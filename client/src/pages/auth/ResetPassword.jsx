@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
-import { Field, Notice } from '../../components/ui/index.jsx';
+import { Field, Notice, GlyphIcon } from '../../components/ui/index.jsx';
 import { BrandMark } from '../../components/layout/Brand.jsx';
 
 export default function ResetPassword() {
@@ -59,13 +59,13 @@ export default function ResetPassword() {
 
         {done ? (
           <div className="state">
-            <div className="state-icon" aria-hidden="true">✓</div>
+            <div className="state-icon" aria-hidden="true"><GlyphIcon value="✓" size={40} /></div>
             <div className="state-title">הסיסמה עודכנה</div>
             <div className="state-text">מעביר אותך למערכת…</div>
           </div>
         ) : linkValid === false ? (
           <div className="state">
-            <div className="state-icon" aria-hidden="true">🔗</div>
+            <div className="state-icon" aria-hidden="true"><GlyphIcon value="🔗" size={40} /></div>
             <div className="state-title">הקישור אינו תקף</div>
             <div className="state-text">
               ייתכן שפג תוקפו או שכבר נעשה בו שימוש. אפשר לבקש קישור חדש.

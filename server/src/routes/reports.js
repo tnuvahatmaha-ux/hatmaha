@@ -7,6 +7,8 @@ import { sendCsv } from '../lib/csv.js';
 import { recordExport } from '../audit/service.js';
 import { query } from '../lib/db.js';
 import { uuid, dateStr } from '../schemas/common.schema.js';
+import { peopleFilter, peopleReach } from '../permissions/scope.js';
+import { addTable, newWorkbook, sendXlsx } from '../lib/xlsx.js';
 
 export const reportsRouter = Router();
 reportsRouter.use(requireAuth);
@@ -18,8 +20,16 @@ const range = z.object({
   domainId: uuid.optional(),
 });
 
+/** רק האנשים שבטווח ההרשאה של הקורא. מוסיף את הפרמטרים ל-params */
+const inReach = (principal, column, params) =>
+  peopleFilter(peopleReach(principal, 'reports', 'view'), column, params);
+
+const siteScope = (req) => ({ siteId: req.query.siteId });
+
 /** שעות לפי מטמיע: משמרות שפורסמו + פעילויות */
-async function workload({ from, to, siteId, domainId }) {
+async function workload(principal, { from, to, siteId, domainId }) {
+  const params = [from, to, siteId ?? null, domainId ?? null];
+  const reach = inReach(principal, 'p.id', params);
   return query(
     `
     with people as (
@@ -27,7 +37,7 @@ async function workload({ from, to, siteId, domainId }) {
         from profiles p
         join site_assignments sa on sa.user_id = p.id
              and sa.deleted_at is null and sa.span @> current_date
-       where p.deleted_at is null and p.base_role in ('implementer','lead')
+       where p.deleted_at is null and p.base_role in ('implementer','lead') and ${reach}
          and ($3::uuid is null or sa.site_id = $3)
          and ($4::uuid is null or exists (select 1 from user_domains ud
                                            where ud.user_id = p.id and ud.domain_id = $4
@@ -62,7 +72,7 @@ async function workload({ from, to, siteId, domainId }) {
       left join acts on acts.user_id = people.id
      order by total_hours desc, people.full_name
     `,
-    [from, to, siteId ?? null, domainId ?? null],
+    params,
   );
 }
 
@@ -70,7 +80,7 @@ reportsRouter.get(
   '/workload',
   requirePermission('reports', 'view', (req) => ({ siteId: req.query.siteId })),
   validate({ query: range }),
-  async (req, res) => res.json({ rows: await workload(req.validQuery) }),
+  async (req, res) => res.json({ rows: await workload(req.user, req.validQuery) }),
 );
 
 /** כיסוי משמרות: תקן מול בפועל, לכל יום, מיקום ומשמרת */
@@ -78,9 +88,11 @@ reportsRouter.get(
   '/coverage',
   requirePermission('reports', 'view', (req) => ({ siteId: req.query.siteId })),
   validate({ query: range.extend({ siteId: uuid }) }),
-  async (req, res) => {
-    const { from, to, siteId } = req.validQuery;
-    const rows = await query(
+  async (req, res) => res.json({ rows: await coverage(req.validQuery) }),
+);
+
+async function coverage({ from, to, siteId }) {
+  return query(
       `
       with days as (select generate_series($2::date, $3::date, '1 day')::date as d)
       select days.d as date, l.id as location_id, l.name as location_name,
@@ -101,19 +113,21 @@ reportsRouter.get(
        order by days.d, l.name, st.display_order, st.start_time
       `,
       [siteId, from, to],
-    );
-    res.json({ rows });
-  },
-);
+  );
+}
 
 /** סטטוס הכשרה של הצוות */
 reportsRouter.get(
   '/training',
   requirePermission('reports', 'view'),
   validate({ query: z.object({ siteId: uuid.optional(), domainId: uuid.optional() }) }),
-  async (req, res) => {
-    const { siteId, domainId } = req.validQuery;
-    const rows = await query(
+  async (req, res) => res.json({ rows: await training(req.user, req.validQuery) }),
+);
+
+async function training(principal, { siteId, domainId }) {
+  const params = [siteId ?? null, domainId ?? null];
+  const reach = inReach(principal, 'p.id', params);
+  return query(
       `select p.id as user_id, p.full_name,
               ts.name_he as training_status,
               count(uti.id)::int as total_items,
@@ -123,7 +137,7 @@ reportsRouter.get(
          from profiles p
          left join training_statuses ts on ts.id = p.training_status_id
          left join user_training_items uti on uti.user_id = p.id and uti.deleted_at is null
-        where p.deleted_at is null and p.base_role in ('implementer','lead')
+        where p.deleted_at is null and p.status = 'active' and p.base_role in ('implementer','lead') and ${reach}
           and ($1::uuid is null or exists (select 1 from site_assignments sa
                                             where sa.user_id = p.id and sa.site_id = $1
                                               and sa.deleted_at is null and sa.span @> current_date))
@@ -132,11 +146,9 @@ reportsRouter.get(
                                               and ud.deleted_at is null))
         group by p.id, p.full_name, ts.name_he
         order by percent, p.full_name`,
-      [siteId ?? null, domainId ?? null],
-    );
-    res.json({ rows });
-  },
-);
+      params,
+  );
+}
 
 /* ───────────────────────── דוח מטמיע ───────────────────────── */
 
@@ -183,7 +195,7 @@ export async function personReport({ userId, from, to }) {
           and ra.assignment_date between $2 and $3
        union all
        select 'activity', a.activity_date::text, a.starts_at, a.ends_at,
-              coalesce(nullif(btrim(a.title), ''), at.name_he), l.name, s.name,
+              coalesce(nullif(btrim(a.title), ''), at.name_he), coalesce(nullif(btrim(a.location_text), ''), l.name), s.name,
               round((extract(epoch from (a.ends_at - a.starts_at)) / 3600.0)::numeric, 2)
          from activities a
          join activity_participants ap on ap.activity_id = a.id and ap.user_id = $1
@@ -199,7 +211,7 @@ export async function personReport({ userId, from, to }) {
       `select ar.id, ar.work_date::text as date, ar.clock_in_at, ar.clock_out_at, ar.note, ar.source,
               round((extract(epoch from (ar.clock_out_at - ar.clock_in_at)) / 3600.0)::numeric, 2) as hours
          from attendance_records ar
-        where ar.user_id = $1 and ar.deleted_at is null and ar.work_date between $2 and $3
+        where ar.user_id = $1 and ar.deleted_at is null and ar.status = 'approved' and ar.work_date between $2 and $3
         order by ar.clock_in_at`,
       [userId, from, to],
     ),
@@ -273,28 +285,32 @@ const fmtHm = (iso) => (iso
   ? new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit' }).format(new Date(iso))
   : '');
 
+function personRows(report) {
+  const days = new Set([
+    ...report.work.map((w) => w.date), ...report.attendance.map((a) => a.date), ...report.absences.map((a) => a.date),
+  ]);
+  return [...days].sort().map((d) => {
+    const work = report.work.filter((w) => w.date === d);
+    const att = report.attendance.filter((a) => a.date === d);
+    const abs = report.absences.filter((a) => a.date === d);
+    return {
+      תאריך: d,
+      'מתוכנן': work.map((w) => `${fmtHm(w.starts_at)}–${fmtHm(w.ends_at)} ${w.title}${w.location_name ? ` · ${w.location_name}` : ''}`).join(' | '),
+      'שעות מתוכננות': r1(work.reduce((s, w) => s + w.hours, 0)),
+      'נוכחות': att.map((a) => `${fmtHm(a.clock_in_at)}–${fmtHm(a.clock_out_at)}`).join(' | '),
+      'שעות בפועל': r1(att.reduce((s, a) => s + (a.hours ?? 0), 0)),
+      'חופש / אילוץ': abs.map((a) => a.type_name).join(', '),
+    };
+  });
+}
+
 reportsRouter.get(
   '/person/export.csv',
   requirePermission('roster', 'view', (req) => ({ targetUserId: req.query.userId })),
   validate({ query: personQuery }),
   async (req, res) => {
     const report = await personReport(req.validQuery);
-    const days = new Set([
-      ...report.work.map((w) => w.date), ...report.attendance.map((a) => a.date), ...report.absences.map((a) => a.date),
-    ]);
-    const rows = [...days].sort().map((d) => {
-      const work = report.work.filter((w) => w.date === d);
-      const att = report.attendance.filter((a) => a.date === d);
-      const abs = report.absences.filter((a) => a.date === d);
-      return {
-        תאריך: d,
-        'מתוכנן': work.map((w) => `${fmtHm(w.starts_at)}–${fmtHm(w.ends_at)} ${w.title}${w.location_name ? ` · ${w.location_name}` : ''}`).join(' | '),
-        'שעות מתוכננות': r1(work.reduce((s, w) => s + w.hours, 0)),
-        'נוכחות': att.map((a) => `${fmtHm(a.clock_in_at)}–${fmtHm(a.clock_out_at)}`).join(' | '),
-        'שעות בפועל': r1(att.reduce((s, a) => s + (a.hours ?? 0), 0)),
-        'חופש / אילוץ': abs.map((a) => a.type_name).join(', '),
-      };
-    });
+    const rows = personRows(report);
     await recordExport(req, { entityType: 'reports.person', filters: req.validQuery, rowCount: rows.length });
     sendCsv(res, `דוח-${report.person?.full_name ?? 'מטמיע'}-${req.validQuery.from}.csv`, rows);
   },
@@ -305,17 +321,23 @@ reportsRouter.get(
   '/requests',
   requirePermission('reports', 'view'),
   validate({ query: range }),
-  async (req, res) => {
-    const { from, to, siteId } = req.validQuery;
+  async (req, res) => res.json(await requestStats(req.user, req.validQuery)),
+);
+
+async function requestStats(principal, { from, to, siteId }) {
+    const params = [from, to, siteId ?? null];
+    const reach = inReach(principal, 'cr.user_id', params);
+    const exceptionParams = [from, to, siteId ?? null];
+    const exceptionReach = inReach(principal, 'e.target_user_id', exceptionParams);
     const [requests, exceptions] = await Promise.all([
       query(
         `select ct.name_he as type_name, cr.status::text as status, count(*)::int as count
            from constraint_requests cr
            join constraint_types ct on ct.id = cr.constraint_type_id
           where cr.deleted_at is null and cr.constraint_date between $1 and $2
-            and ($3::uuid is null or cr.site_id = $3)
+            and ($3::uuid is null or cr.site_id = $3) and ${reach}
           group by ct.name_he, cr.status order by ct.name_he`,
-        [from, to, siteId ?? null],
+        params,
       ),
       query(
         `select e.status::text as status, count(*)::int as count,
@@ -323,21 +345,20 @@ reportsRouter.get(
                   as avg_hours_to_decision
            from exception_requests e
           where e.deleted_at is null and e.created_at::date between $1 and $2
-            and ($3::uuid is null or e.site_id = $3)
+            and ($3::uuid is null or e.site_id = $3) and ${exceptionReach}
           group by e.status`,
-        [from, to, siteId ?? null],
+        exceptionParams,
       ),
     ]);
-    res.json({ requests, exceptions });
-  },
-);
+    return { requests, exceptions };
+}
 
 reportsRouter.get(
   '/workload/export.csv',
   requirePermission('reports', 'export', (req) => ({ siteId: req.query.siteId })),
   validate({ query: range }),
   async (req, res) => {
-    const rows = (await workload(req.validQuery)).map((r) => ({
+    const rows = (await workload(req.user, req.validQuery)).map((r) => ({
       שם: r.full_name,
       'שעות משמרות': r.shift_hours,
       'שעות פעילויות': r.activity_hours,
@@ -345,5 +366,83 @@ reportsRouter.get(
     }));
     await recordExport(req, { entityType: 'reports.workload', filters: req.validQuery, rowCount: rows.length });
     sendCsv(res, `דוח-שעות-${req.validQuery.from}.csv`, rows);
+  },
+);
+
+/* ───────────────────────── ייצוא לאקסל ───────────────────────── */
+
+const heDate = (d) => String(d).slice(0, 10).split('-').reverse().join('.');
+const STATUS = {
+  draft: 'טיוטה', submitted: 'ממתין', pending: 'ממתין', approved: 'אושר', rejected: 'נדחה', cancelled: 'בוטל', expired: 'פג תוקף',
+};
+
+async function sendReport(req, res, name, sheets, period) {
+  const wb = newWorkbook();
+  for (const [title, rows] of sheets) addTable(wb, title, rows, { title: `${title}${period ? ` · ${period}` : ''}` });
+  await recordExport(req, {
+    entityType: `reports.${name}`, filters: req.validQuery, rowCount: sheets.reduce((n, [, rows]) => n + rows.length, 0),
+  });
+  await sendXlsx(res, `${sheets[0][0]}.xlsx`, wb);
+}
+const periodOf = ({ from, to }) => `${heDate(from)} – ${heDate(to)}`;
+
+reportsRouter.get(
+  '/workload/export.xlsx',
+  requirePermission('reports', 'view', siteScope),
+  validate({ query: range }),
+  async (req, res) => sendReport(req, res, 'workload', [['עומס שעות', (await workload(req.user, req.validQuery)).map((r) => ({
+    שם: r.full_name, 'שעות משמרות': r.shift_hours, 'שעות פעילויות': r.activity_hours, 'סה״כ שעות': r.total_hours,
+  }))]], periodOf(req.validQuery)),
+);
+
+reportsRouter.get(
+  '/coverage/export.xlsx',
+  requirePermission('reports', 'view', siteScope),
+  validate({ query: range.extend({ siteId: uuid }) }),
+  async (req, res) => sendReport(req, res, 'coverage', [['כיסוי משמרות', (await coverage(req.validQuery)).map((r) => ({
+    תאריך: heDate(r.date), מיקום: r.location_name, משמרת: r.shift_name,
+    תקן: r.required_staff, משובצים: r.assigned, חסרים: r.gap,
+  }))]], periodOf(req.validQuery)),
+);
+
+reportsRouter.get(
+  '/training/export.xlsx',
+  requirePermission('reports', 'view'),
+  validate({ query: z.object({ siteId: uuid.optional(), domainId: uuid.optional() }) }),
+  async (req, res) => sendReport(req, res, 'training', [['סטטוס הכשרה', (await training(req.user, req.validQuery)).map((r) => ({
+    שם: r.full_name, סטטוס: r.training_status ?? '', 'שלבים שהושלמו': r.completed_items,
+    'סה״כ שלבים': r.total_items, 'התקדמות באחוזים': r.percent,
+  }))]]),
+);
+
+reportsRouter.get(
+  '/requests/export.xlsx',
+  requirePermission('reports', 'view'),
+  validate({ query: range }),
+  async (req, res) => {
+    const stats = await requestStats(req.user, req.validQuery);
+    await sendReport(req, res, 'requests', [
+      ['בקשות', stats.requests.map((r) => ({ סוג: r.type_name, סטטוס: STATUS[r.status] ?? r.status, כמות: r.count }))],
+      ['חריגות', stats.exceptions.map((r) => ({
+        סטטוס: STATUS[r.status] ?? r.status, כמות: r.count, 'שעות עד החלטה': r.avg_hours_to_decision ?? '',
+      }))],
+    ], periodOf(req.validQuery));
+  },
+);
+
+reportsRouter.get(
+  '/person/export.xlsx',
+  requirePermission('roster', 'view', (req) => ({ targetUserId: req.query.userId })),
+  validate({ query: personQuery }),
+  async (req, res) => {
+    const report = await personReport(req.validQuery);
+    const summary = report.months.map((m) => ({
+      חודש: m.key.split('-').reverse().join('.'), משמרות: m.shifts, 'ימי עבודה': m.work_days,
+      'שעות מתוכננות': m.planned_hours, 'שעות בפועל': m.actual_hours, 'ימי היעדרות': m.absence_days,
+    }));
+    await sendReport(req, res, 'person', [
+      [`דוח ${report.person?.full_name ?? 'מטמיע'}`, personRows(report).map((r) => ({ ...r, תאריך: heDate(r.תאריך) }))],
+      ['סיכום חודשי', summary],
+    ], periodOf(req.validQuery));
   },
 );

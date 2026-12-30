@@ -1,42 +1,17 @@
-import { useEffect, useState } from 'react';
-import { NavLink, Outlet, useLocation } from 'react-router-dom';
-import { LogOut, MoreHorizontal, FlaskConical } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import {
+  Bell, LogOut, Monitor, Moon, MoreHorizontal, PanelRightClose, PanelRightOpen, Search, Sun, User,
+} from 'lucide-react';
 import { usePermissions } from '../../context/PermissionsContext.jsx';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { get } from '../../lib/api.js';
+import { useTheme } from '../../lib/theme.js';
 import { ROLE_NAMES, initials } from '../../lib/format.js';
-import { Loading, ErrorState, Modal } from '../ui/index.jsx';
+import { Loading, ErrorState, Modal, Menu, Segmented } from '../ui/index.jsx';
 import { NAV_ICONS } from '../ui/icons.jsx';
 import { Brand, BrandMark, APP_NAME } from './Brand.jsx';
-
-/**
- * תפריט הניווט.
- *
- * כל פריט מצהיר על ההרשאה שהוא דורש, ומוצג רק אם יש אותה בפועל. זו
- * נוחות: השרת בודק שוב בכל בקשה, והנתיב עצמו מוגן גם אם מישהו יקליד
- * אותו ישירות.
- */
-const NAV = [
-  { group: 'ראשי', to: '/', label: 'בית', end: true, tab: 1 },
-  { group: 'ראשי', to: '/dashboard', label: 'דשבורד', need: ['reports', 'view'], roles: ['manager'] },
-  { group: 'ראשי', to: '/schedule', label: 'הלו״ז שלי', icon: '/my-schedule', tab: 2, selfOnly: true },
-  { group: 'ראשי', to: '/team-schedule', label: 'לו״ז צוות', need: ['teamSchedule', 'view'] },
-  { group: 'ראשי', to: '/my-team', label: 'הצוות שלי', need: ['implementers', 'view'], roles: ['mentor'] },
-  { group: 'ראשי', to: '/messages', label: 'הודעות', badge: 'messages', tab: 3 },
-  { group: 'ראשי', to: '/skills', label: 'סקילומטר', need: ['skills', 'view'] },
-  { group: 'ראשי', to: '/attendance', label: 'נוכחות', need: ['roster', 'view'] },
-  { group: 'ראשי', to: '/training', label: 'הכשרה', roles: ['manager', 'mentor'] },
-  { group: 'בקשות', to: '/requests', label: 'בקשות וזמינות', need: ['requests', 'create'], selfOnly: true },
-  { group: 'בקשות', to: '/approvals', label: 'בקשות ואישורים', need: ['requests', 'approve'] },
-  { group: 'בקשות', to: '/activities', label: 'פעילויות והדרכות', need: ['activities', 'view'] },
-  { group: 'ניהול', to: '/roster', label: 'בונה סידור', need: ['roster', 'edit'] },
-  { group: 'ניהול', to: '/sites', label: 'אתרים', need: ['sites', 'edit'] },
-  { group: 'ניהול', to: '/implementers', label: 'אנשים', need: ['users', 'create'] },
-  { group: 'ניהול', to: '/reports', label: 'דוחות', need: ['reports', 'view'], roles: ['manager'] },
-  { group: 'ניהול', to: '/settings', label: 'הגדרות', need: ['settings', 'view'] },
-  { group: 'אישי', to: '/notifications', label: 'התראות', badge: 'unread', tab: 4 },
-  { group: 'אישי', to: '/profile', label: 'פרופיל' },
-];
+import { EXTRA, navOf, visibleNav } from './nav.js';
 
 function NavIcon({ item, size = 18 }) {
   const Cmp = NAV_ICONS[item.icon ?? item.to];
@@ -45,26 +20,33 @@ function NavIcon({ item, size = 18 }) {
 
 function Badge({ count, label }) {
   if (!count) return null;
-  return (
-    <span className="nav-badge" aria-label={label}>
-      {count > 99 ? '99+' : count}
-    </span>
-  );
+  return <span className="nav-badge" aria-label={label}>{count > 99 ? '99+' : count}</span>;
 }
 
+const THEMES = [
+  { value: 'light', label: 'בהיר', icon: Sun },
+  { value: 'dark', label: 'כהה', icon: Moon },
+  { value: 'auto', label: 'לפי המכשיר', icon: Monitor },
+];
+
 export function AppLayout() {
-  const { loading, error, profile, role, can, reload, submitsAvailability } = usePermissions();
+  const permissions = usePermissions();
+  const { loading, error, profile, role, reload } = permissions;
   const { signOut, isLocalAuth } = useAuth();
   const location = useLocation();
   const [unread, setUnread] = useState(0);
   const [messages, setMessages] = useState(0);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [theme, setTheme] = useTheme();
+  const [mini, setMini] = useState(() => {
+    try { return localStorage.getItem('hatmaha.nav') === 'mini'; } catch { return false; }
+  });
 
   // המונים מתרעננים בכל מעבר מסך, ובנוסף כל שתי דקות
   useEffect(() => {
     if (!profile) return undefined;
     let active = true;
-
     const poll = () => {
       get('/api/notifications', { unreadOnly: true, limit: 1 })
         .then((data) => active && setUnread(data.unread ?? 0))
@@ -75,7 +57,6 @@ export function AppLayout() {
         ))
         .catch(() => {});
     };
-
     poll();
     const timer = setInterval(poll, 120_000);
     return () => {
@@ -86,12 +67,19 @@ export function AppLayout() {
 
   useEffect(() => setMoreOpen(false), [location.pathname]);
 
-  if (loading) {
-    return (
-      <div className="auth-shell">
-        <Loading text="טוען את המערכת…" />
-      </div>
-    );
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  if (loading && !profile) {
+    return <div className="auth-shell"><Loading text="טוען את המערכת…" /></div>;
   }
 
   if (error) {
@@ -99,111 +87,114 @@ export function AppLayout() {
       <div className="auth-shell">
         <div className="auth-card">
           <ErrorState error={error} onRetry={reload} />
-          <div className="mt-3">
-            <button type="button" className="btn" onClick={signOut}>
-              התנתקות
-            </button>
-          </div>
+          <div className="mt-3"><button type="button" className="btn" onClick={signOut}>התנתקות</button></div>
         </div>
       </div>
     );
   }
 
-  const items = NAV.filter((item) => {
-    if (item.roles && !item.roles.includes(role)) return false;
-    if (item.need && !can(item.need[0], item.need[1])) return false;
-    // מנהל הטמעה אינו מגיש זמינות ואינו משובץ — אין לו לו״ז אישי או טופס הגשה
-    if (item.selfOnly && !submitsAvailability) return false;
-    return true;
+  const items = visibleNav(permissions);
+  const current = navOf(location.pathname);
+  const signOutLabel = isLocalAuth ? 'החלפת משתמש' : 'התנתקות';
+
+  const toggleMini = () => setMini((v) => {
+    try { localStorage.setItem('hatmaha.nav', v ? 'full' : 'mini'); } catch { /* לא נשמר */ }
+    return !v;
   });
 
-  const counts = { unread, messages };
-  const badgeFor = (item) =>
-    item.badge && (
-      <Badge
-        count={counts[item.badge]}
-        label={item.badge === 'unread' ? `${unread} התראות שלא נקראו` : `${messages} הודעות חדשות`}
-      />
-    );
+  const badgeFor = (item) => item.badge && <Badge count={messages} label={`${messages} הודעות חדשות`} />;
+  const groups = [...new Set(items.map((i) => i.group))];
 
   const navList = (
     <nav className="nav" aria-label="ניווט ראשי">
-      {items.map((item, i) => (
-        <div key={item.to}>
-          {item.group !== items[i - 1]?.group && <div className="nav-group-label">{item.group}</div>}
-          <NavLink
-            to={item.to}
-            end={item.end}
-            className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}
-          >
-            <span className="nav-icon" aria-hidden="true"><NavIcon item={item} /></span>
-            <span>{item.label}</span>
-            {badgeFor(item)}
-          </NavLink>
+      {groups.map((group) => (
+        <div className="nav-group" key={group}>
+          <div className="nav-group-label">{group}</div>
+          {items.filter((i) => i.group === group).map((item) => (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              end={item.end}
+              title={mini ? item.label : undefined}
+              aria-label={item.label}
+              className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}
+            >
+              <span className="nav-icon" aria-hidden="true"><NavIcon item={item} /></span>
+              <span className="nav-label">{item.label}</span>
+              {badgeFor(item)}
+            </NavLink>
+          ))}
         </div>
       ))}
     </nav>
   );
 
-  const tabs = items.filter((i) => i.tab).sort((a, b) => a.tab - b.tab).slice(0, 4);
+  // בטלפון: מי שמשובץ מקבל לו״ז ובקשות, ומי שמנהל מקבל סידור ואישורים
+  const tabs = [];
+  for (const slot of [1, 2, 3, 4]) {
+    const item = items.find((i) => i.tab === slot);
+    if (item) tabs.push(item);
+  }
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-nav={mini ? 'mini' : 'full'}>
       <a href="#main" className="sr-only">דילוג לתוכן הראשי</a>
 
       <aside className="sidebar">
-        <Brand sub={ROLE_NAMES[role] ?? ''} />
+        <Brand />
         {navList}
         <div className="sidebar-footer">
-          <Avatar name={profile?.full_name} size={32} />
-          <div className="who">
-            <strong>{profile?.full_name}</strong>
-            {ROLE_NAMES[role]}
-          </div>
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={signOut}
-            aria-label={isLocalAuth ? 'החלפת משתמש' : 'התנתקות'}
-            title={isLocalAuth ? 'החלפת משתמש' : 'התנתקות'}
-          >
-            <LogOut size={17} />
+          <button type="button" className="icon-btn" onClick={toggleMini}
+            aria-label={mini ? 'הרחבת התפריט' : 'צמצום התפריט'} title={mini ? 'הרחבת התפריט' : 'צמצום התפריט'}>
+            {mini ? <PanelRightOpen /> : <PanelRightClose />}
           </button>
         </div>
       </aside>
 
-      <header className="mobile-top">
-        <BrandMark />
-        <span className="brand-title">{APP_NAME}</span>
-        <span className="row-end"><Avatar name={profile?.full_name} size={30} /></span>
-      </header>
+      <div className="page">
+        <header className="mobile-top">
+          <BrandMark />
+          <span className="brand-title">{current?.label === 'בית' ? APP_NAME : current?.label ?? APP_NAME}</span>
+          <span className="row-end row" style={{ gap: 4 }}>
+            <button type="button" className="icon-btn" onClick={() => setSearchOpen(true)} aria-label="חיפוש מסך"><Search /></button>
+            <NavLink to="/notifications" className="icon-btn" aria-label={`התראות${unread ? `, ${unread} חדשות` : ''}`}>
+              <Bell /><Badge count={unread} />
+            </NavLink>
+          </span>
+        </header>
 
-      <main className="main" id="main">
-        {isLocalAuth && (
-          <div className="notice notice-warn small dev-notice" role="status" style={{ maxWidth: 1180, marginInline: 'auto', marginBlockEnd: 20 }}>
-            <FlaskConical size={16} aria-hidden="true" />
-            <span style={{ flex: 1 }}>
-              <span className="bold">מצב פיתוח מקומי</span> — מחובר/ת כ{profile?.full_name}
-              {' '}({ROLE_NAMES[role]}). כניסה ללא סיסמה, לא לשימוש בייצור.
-            </span>
-            <button type="button" className="btn btn-sm" onClick={signOut}>
-              כניסה כמשתמש אחר
-            </button>
+        <header className="topbar">
+          <button type="button" className="search-trigger" onClick={() => setSearchOpen(true)}>
+            <Search size={15} aria-hidden="true" /> חיפוש מסך <kbd>Ctrl K</kbd>
+          </button>
+          {isLocalAuth && <span className="tag tag-warn" title="כניסה ללא סיסמה, לא לשימוש בייצור">פיתוח מקומי</span>}
+          <NavLink to="/notifications" className="icon-btn" title="התראות" aria-label={`התראות${unread ? `, ${unread} חדשות` : ''}`}>
+            <Bell /><Badge count={unread} />
+          </NavLink>
+          <Menu
+            label="החשבון שלי"
+            className="user-trigger"
+            trigger={<><Avatar name={profile?.full_name} size={30} /><span className="who"><strong>{profile?.full_name}</strong>{ROLE_NAMES[role]}</span></>}
+            items={[
+              { label: 'פרופיל', icon: User, to: '/profile' },
+              '-',
+              ...THEMES.map((t) => ({ label: t.label, icon: t.icon, checked: theme === t.value, onClick: () => setTheme(t.value) })),
+              '-',
+              { label: signOutLabel, icon: LogOut, onClick: signOut },
+            ]}
+          />
+        </header>
+
+        <main className="main" id="main">
+          <div className={`view${current?.wide ? ' is-wide' : ''}`}>
+            <Outlet />
           </div>
-        )}
-        <div className="view">
-          <Outlet />
-        </div>
-      </main>
+        </main>
+      </div>
 
       <nav className="mobile-tabbar" aria-label="ניווט מהיר">
         {tabs.map((item) => (
-          <NavLink
-            key={item.to}
-            to={item.to}
-            end={item.end}
-            className={({ isActive }) => `tab-item${isActive ? ' active' : ''}`}
-          >
+          <NavLink key={item.to} to={item.to} end={item.end} className={({ isActive }) => `tab-item${isActive ? ' active' : ''}`}>
             <NavIcon item={item} size={24} />
             <span>{item.label}</span>
             {badgeFor(item)}
@@ -216,17 +207,62 @@ export function AppLayout() {
       </nav>
 
       {moreOpen && (
-        <Modal title={APP_NAME} onClose={() => setMoreOpen(false)}>
+        <Modal title={profile?.full_name ?? APP_NAME} onClose={() => setMoreOpen(false)}>
           <div className="more-sheet">
             {navList}
             <div className="divider" />
-            <button type="button" className="btn" style={{ width: '100%' }} onClick={signOut}>
-              <LogOut size={16} /> {isLocalAuth ? 'החלפת משתמש' : 'התנתקות'}
-            </button>
+            <div className="stack">
+              <NavLink to="/profile" className="btn"><User size={16} /> פרופיל</NavLink>
+              <Segmented label="מראה" value={theme} onChange={setTheme} options={THEMES} />
+              <button type="button" className="btn" onClick={signOut}><LogOut size={16} /> {signOutLabel}</button>
+            </div>
           </div>
         </Modal>
       )}
+
+      {searchOpen && <ScreenSearch items={[...items, ...EXTRA]} onClose={() => setSearchOpen(false)} />}
     </div>
+  );
+}
+
+/** חיפוש מסך: Ctrl+K, חצים ו-Enter */
+function ScreenSearch({ items, onClose }) {
+  const navigate = useNavigate();
+  const [q, setQ] = useState('');
+  const [at, setAt] = useState(0);
+  const found = useMemo(() => {
+    const text = q.trim().replace(/["״]/g, '');
+    return items.filter((i) => `${i.label} ${i.keywords ?? ''} ${i.group ?? ''}`.replace(/["״]/g, '').includes(text));
+  }, [q, items]);
+  const go = (item) => {
+    if (!item) return;
+    onClose();
+    navigate(item.to);
+  };
+  const onKeyDown = (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      setAt((v) => (v + (e.key === 'ArrowDown' ? 1 : -1) + found.length) % Math.max(1, found.length));
+    }
+    if (e.key === 'Enter') go(found[at]);
+  };
+
+  return (
+    <Modal title="חיפוש מסך" onClose={onClose} width={520} bare>
+      <div className="palette">
+        <input type="search" value={q} placeholder="לאן לעבור?" aria-label="חיפוש מסך" onKeyDown={onKeyDown}
+          onChange={(e) => { setQ(e.target.value); setAt(0); }} />
+        <div className="palette-list" role="listbox" aria-label="מסכים">
+          {found.map((item, i) => (
+            <button key={item.to} type="button" role="option" aria-selected={i === at} className="menu-item"
+              onMouseEnter={() => setAt(i)} onClick={() => go(item)}>
+              <NavIcon item={item} /> <span>{item.label}</span> <span className="tiny muted">{item.group}</span>
+            </button>
+          ))}
+          {!found.length && <p className="small muted" style={{ padding: 14 }}>אין מסך בשם הזה.</p>}
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -243,19 +279,32 @@ export function ViewHead({ title, subtitle, actions }) {
   );
 }
 
+const AVATAR_TONES = ['morning', 'night', 'afternoon', 'primary'];
+
 export function Avatar({ name, size = 36 }) {
+  // אותו אדם מקבל תמיד אותו גוון
+  const tone = AVATAR_TONES[[...(name ?? '')].reduce((n, c) => n + c.charCodeAt(0), 0) % AVATAR_TONES.length];
+  const own = tone === 'primary';
   return (
-    <div
+    <span
+      className="avatar"
       aria-hidden="true"
       style={{
-        width: size, height: size, flexShrink: 0,
-        borderRadius: '50%',
-        background: 'linear-gradient(160deg, #a1a1a6, #6e6e73)', color: '#fff',
-        display: 'grid', placeItems: 'center',
-        fontWeight: 600, fontSize: size * 0.38, letterSpacing: '-0.02em',
+        width: size, height: size, fontSize: size * 0.38,
+        background: own ? 'var(--primary-ink)' : `var(--${tone}-bg)`, color: own ? 'var(--primary)' : `var(--${tone}-ink)`,
       }}
     >
       {initials(name)}
-    </div>
+    </span>
+  );
+}
+
+/** אדם: אווטאר, שם ושורת משנה */
+export function Person({ name, sub, size = 30 }) {
+  return (
+    <span className="person">
+      <Avatar name={name} size={size} />
+      <span className="person-name">{name}{sub && <small>{sub}</small>}</span>
+    </span>
   );
 }

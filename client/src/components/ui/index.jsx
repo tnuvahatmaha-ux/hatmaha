@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useId } from 'react';
-import { X, ChevronLeft, ChevronRight, ChevronDown } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Check, X, ChevronLeft, ChevronRight, ChevronDown } from 'lucide-react';
 import { GlyphIcon } from './icons.jsx';
 
 export { GlyphIcon };
@@ -139,11 +140,20 @@ export function Forbidden({ text = 'הפריט המבוקש נמצא מחוץ ל
  * עוטף מסך ומכסה את ארבעת המצבים בבת אחת.
  * כל מסך במערכת עובר דרכו, ולכן אין מסך שמציג ריק לבן כשמשהו נכשל.
  */
-export function StateView({ loading, error, empty, emptyProps, onRetry, children }) {
-  if (loading) return <Loading />;
+export function StateView({ loading, error, empty, emptyProps, onRetry, skeleton, children }) {
+  if (loading) return skeleton ? <Skeleton /> : <Loading />;
   if (error) return <ErrorState error={error} onRetry={onRetry} />;
   if (empty) return <Empty {...emptyProps} />;
   return children;
+}
+
+/** שלד טעינה: צורת התוכן לפני שהוא מגיע */
+export function Skeleton({ rows = 6 }) {
+  return (
+    <div className="skeleton" role="status" aria-label="טוען">
+      {Array.from({ length: rows }, (_, i) => <span key={i} />)}
+    </div>
+  );
 }
 
 /* ==========================================================================
@@ -154,9 +164,12 @@ export function StateView({ loading, error, empty, emptyProps, onRetry, children
  * מודאל עם לכידת מיקוד, סגירה ב-Escape ונעילת גלילה — שלושת הדברים
  * שחסרו בפרוטוטייפ והפכו אותו לבלתי שמיש במקלדת.
  */
-export function Modal({ title, onClose, children, footer, width = 560 }) {
+export function Modal({ title, onClose, children, footer, width = 560, side = false, bare = false }) {
   const ref = useRef(null);
   const titleId = useId();
+  // onClose מתחלף בכל רינדור; בלי ref המיקוד היה קופץ לשדה הראשון בכל הקלדה
+  const close = useRef(onClose);
+  close.current = onClose;
 
   useEffect(() => {
     const previouslyFocused = document.activeElement;
@@ -166,7 +179,7 @@ export function Modal({ title, onClose, children, footer, width = 560 }) {
     const onKeyDown = (event) => {
       if (event.key === 'Escape') {
         event.stopPropagation();
-        onClose();
+        close.current();
         return;
       }
       if (event.key !== 'Tab') return;
@@ -200,29 +213,121 @@ export function Modal({ title, onClose, children, footer, width = 560 }) {
     return () => {
       document.removeEventListener('keydown', onKeyDown, true);
       document.body.style.overflow = overflow;
-      previouslyFocused?.focus?.();
+      previouslyFocused?.focus?.({ preventScroll: true });
     };
-  }, [onClose]);
+  }, []);
 
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className={side ? 'drawer-backdrop' : 'modal-backdrop'} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div
-        className="modal"
-        style={{ maxWidth: width }}
+        className={side ? 'drawer' : 'modal'}
+        style={side ? undefined : { maxWidth: width }}
         role="dialog"
         aria-modal="true"
-        aria-labelledby={titleId}
+        aria-label={bare ? title : undefined}
+        aria-labelledby={bare ? undefined : titleId}
         ref={ref}
       >
-        <div className="modal-head">
+        {!bare && <div className="modal-head">
           <h2 id={titleId}>{title}</h2>
           <button type="button" className="btn btn-icon" onClick={onClose} aria-label="סגירה">
             <X size={16} strokeWidth={2.4} />
           </button>
-        </div>
-        <div className="modal-body">{children}</div>
+        </div>}
+        {bare ? children : <div className="modal-body">{children}</div>}
         {footer && <div className="modal-foot">{footer}</div>}
       </div>
+    </div>
+  );
+}
+
+/** חלונית צד: פרטים ועריכה בלי לאבד את המסך שמאחור */
+export const Drawer = (props) => <Modal side {...props} />;
+
+/** תפריט נפתח. items: '-' מפריד; to לקישור, onClick לפעולה */
+export function Menu({ trigger, items, label, className = 'btn', align = 'end' }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const outside = (e) => !ref.current?.contains(e.target) && setOpen(false);
+    const key = (e) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        ref.current?.querySelector('button')?.focus();
+      }
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      e.preventDefault();
+      const all = [...ref.current.querySelectorAll('[role^=menuitem]:not(:disabled)')];
+      const at = all.indexOf(document.activeElement);
+      all[(at + (e.key === 'ArrowDown' ? 1 : -1) + all.length) % all.length]?.focus();
+    };
+    document.addEventListener('mousedown', outside);
+    document.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('mousedown', outside);
+      document.removeEventListener('keydown', key);
+    };
+  }, [open]);
+
+  return (
+    <div className="menu-wrap" ref={ref}>
+      <button type="button" className={className} aria-haspopup="menu" aria-expanded={open} aria-label={label} onClick={() => setOpen((v) => !v)}>
+        {trigger}
+      </button>
+      {open && (
+        <div className={`menu${align === 'start' ? ' start' : ''}`} role="menu">
+          {items.filter(Boolean).map((item, i) => {
+            if (item === '-') return <div key={i} className="menu-sep" role="separator" />;
+            const Icon = item.icon;
+            const body = (
+              <>
+                {Icon && <Icon aria-hidden="true" />}
+                <span>{item.label}</span>
+                {item.checked && <Check aria-hidden="true" style={{ marginInlineStart: 'auto', color: 'var(--primary)' }} />}
+              </>
+            );
+            const cls = `menu-item${item.danger ? ' danger' : ''}`;
+            return item.to
+              ? <Link key={i} role="menuitem" className={cls} to={item.to} onClick={() => setOpen(false)}>{body}</Link>
+              : (
+                <button key={i} type="button" className={cls} disabled={item.disabled}
+                  role={item.checked === undefined ? 'menuitem' : 'menuitemradio'} aria-checked={item.checked}
+                  onClick={() => { setOpen(false); item.onClick(); }}>
+                  {body}
+                </button>
+              );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** בחירה מרובה ברשימה: מה מסומן, וסימון הכול. מה שנעלם מהרשימה יורד מהבחירה. */
+export function useSelection(ids) {
+  const [picked, setPicked] = useState([]);
+  const live = picked.filter((id) => ids.includes(id));
+  return {
+    ids: live,
+    has: (id) => live.includes(id),
+    toggle: (id) => setPicked(live.includes(id) ? live.filter((x) => x !== id) : [...live, id]),
+    all: ids.length > 0 && live.length === ids.length,
+    toggleAll: () => setPicked(live.length === ids.length ? [] : ids),
+    clear: () => setPicked([]),
+  };
+}
+
+/** פס פעולות שצף כל עוד יש משהו מסומן */
+export function SelectBar({ selection, children }) {
+  if (!selection.ids.length) return null;
+  return (
+    <div className="select-bar" role="region" aria-label="פעולות על המסומנים">
+      <strong className="tnum">{selection.ids.length === 1 ? 'פריט אחד מסומן' : `${selection.ids.length} מסומנים`}</strong>
+      <span style={{ flex: 1 }} />
+      {children}
+      <button type="button" className="btn btn-sm" onClick={selection.clear}>ניקוי</button>
     </div>
   );
 }
@@ -245,7 +350,7 @@ export function ConfirmDialog({ title, message, confirmLabel = 'אישור', ton
         </>
       }
     >
-      <p>{message}</p>
+      {typeof message === 'string' ? <p>{message}</p> : message}
     </Modal>
   );
 }
@@ -311,7 +416,7 @@ export function ChipPicker({ options, selected, onToggle, emptyText = 'אין א
             onClick={() => onToggle(option.value)}
             aria-pressed={on}
           >
-            {on && <span aria-hidden="true">✓</span>}
+            {on && <Check size={13} aria-hidden="true" style={{ verticalAlign: -2, marginInlineEnd: 4 }} />}
             {option.label}
           </button>
         );

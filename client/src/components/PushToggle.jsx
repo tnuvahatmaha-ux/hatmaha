@@ -67,7 +67,7 @@ export function PushToggle({ compact = false }) {
     <div className="stack" style={{ gap: 8 }}>
       {state === 'on' && (
         <div className="row" style={{ gap: 6 }}>
-          <span className="small">✓ פעיל במכשיר הזה</span>
+          <span className="small">פעיל במכשיר הזה</span>
           <button type="button" className="btn btn-sm" onClick={() => post('/api/push/test').then(() => toast.success('נשלחה התראת ניסיון')).catch(toast.error)}>
             שליחת ניסיון
           </button>

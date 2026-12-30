@@ -5,10 +5,12 @@ import { AppError } from '../lib/errors.js';
 import { evaluateAndExecute } from '../rules/exceptions.js';
 import { registerAction } from '../rules/actions.js';
 import { notify } from '../notifications/service.js';
+import { operationalSites, siteReach } from '../permissions/scope.js';
+import { today } from '../lib/time.js';
 
 const PERSON_SELECT = `
   select p.id, p.full_name, p.email, p.phone, p.bio, p.base_role::text as base_role,
-         p.status::text as status, p.intake_date, p.notes, p.row_version, p.created_at,
+         p.status::text as status, p.left_on::text as left_on, p.left_reason, p.intake_date, p.notes, p.row_version, p.created_at,
          ts.code as training_status_code, ts.name_he as training_status_name,
          coalesce((select json_agg(json_build_object('id', s.id, 'name', s.name,
                     'role', sa.assignment_role))
@@ -34,8 +36,10 @@ const PERSON_SELECT = `
 
 /** רשימת משתמשים, מסוננת ל-Scope של הקורא */
 export async function list(principal, filters = {}) {
-  const isManager = principal.baseRole === 'manager';
-  return query(
+  const sites = siteReach(principal, 'users');
+  const extra = operationalSites(principal);
+  const everyone = sites === null || extra === null;
+  const rows = await query(
     `${PERSON_SELECT}
        and ($1 or p.id = $2 or p.id = any($3::uuid[])
             or exists (select 1 from site_assignments sa
@@ -55,11 +59,20 @@ export async function list(principal, filters = {}) {
      order by p.full_name
      limit $10`,
     [
-      isManager, principal.userId, principal.scopes.assignedUserIds, principal.scopes.siteIds,
+      everyone, principal.userId, principal.scopes.assignedUserIds,
+      everyone ? [] : [...new Set([...sites, ...extra])],
       filters.role ?? null, filters.status ?? null, filters.siteId ?? null,
       filters.domainId ?? null, filters.q ?? null, filters.limit ?? 200,
     ],
   );
+  if (sites === null) return rows;
+
+  // מי שמופיע רק בגלל גישה למסך אחר (למשל בונה סידור) — שם ושיוכים, בלי פרטים אישיים
+  const visible = new Set(sites);
+  const team = new Set([principal.userId, ...principal.scopes.assignedUserIds]);
+  return rows.map((r) => (team.has(r.id) || r.sites.some((s) => visible.has(s.id))
+    ? r
+    : { ...r, email: null, phone: null, bio: null, notes: null }));
 }
 
 export async function get(userId) {
@@ -79,6 +92,9 @@ export async function updateProfile(actor, userId, input, req) {
     assertIfMatch(req, current);
 
     const isSelfEdit = actor.userId === userId && actor.baseRole !== 'manager';
+    if (!isSelfEdit && current.base_role === 'manager' && actor.baseRole !== 'manager') {
+      throw new AppError('E_FORBIDDEN', 'רק מנהל הטמעה יכול לערוך מנהל אחר');
+    }
     let allowed = input;
 
     if (isSelfEdit) {
@@ -179,6 +195,14 @@ async function applyRoleChange(tx, actor, before, after) {
     if (team.length) warnings.push(`${team.length} מטמיעים נשארו ללא המדריך הזה`);
     if (resp.length) warnings.push(`הסתיימו ${resp.length} תחומי אחריות של המדריך`);
   }
+
+  // ההרשאות משתנות עם התפקיד: רמות אישיות שנקבעו לתפקיד הקודם מתאפסות
+  const tabs = await tx.query(
+    `update user_tab_permissions set deleted_at = now(), deleted_by = $2
+      where user_id = $1 and deleted_at is null returning id`,
+    [after.id, actor.userId],
+  );
+  if (tabs.length) warnings.push(`אופסו ${tabs.length} הרשאות אישיות, וחלות ההרשאות של התפקיד החדש`);
 
   await notify(tx, {
     typeCode: 'permission_changed',
@@ -290,6 +314,9 @@ export async function deactivate(actor, userId) {
     );
     const [target] = await tx.query('select base_role::text as role from profiles where id = $1', [userId]);
 
+    if (target?.role === 'manager' && actor.baseRole !== 'manager') {
+      throw new AppError('E_FORBIDDEN', 'רק מנהל הטמעה יכול להשבית מנהל אחר');
+    }
     // המערכת חייבת להישאר ניתנת לניהול
     if (target?.role === 'manager' && managers.n === 0) {
       throw new AppError('E_VALIDATION', 'לא ניתן להשבית את מנהל ההטמעה האחרון במערכת');
@@ -308,6 +335,129 @@ export async function deactivate(actor, userId) {
   });
 }
 
+/* ───────────────────────── סיום עבודה ───────────────────────── */
+
+async function assertCanClose(tx, actor, userId) {
+  if (userId === actor.userId) throw new AppError('E_VALIDATION', 'לא ניתן לסגור את המשתמש המחובר');
+  const target = await tx.required(
+    `select id, full_name, base_role::text as base_role, status::text as status from profiles
+      where id = $1 and deleted_at is null for update`,
+    [userId], 'המשתמש המבוקש לא נמצא',
+  );
+  if (target.base_role === 'manager') {
+    if (actor.baseRole !== 'manager') throw new AppError('E_FORBIDDEN', 'רק מנהל הטמעה יכול לסגור מנהל אחר');
+    const [others] = await tx.query(
+      `select count(*)::int as n from profiles
+        where base_role = 'manager' and status = 'active' and deleted_at is null and id <> $1`,
+      [userId],
+    );
+    if (others.n === 0) throw new AppError('E_VALIDATION', 'לא ניתן לסגור את מנהל ההטמעה האחרון במערכת');
+  }
+  return target;
+}
+
+/**
+ * סיום עבודה. date הוא יום העבודה האחרון.
+ *
+ * תאריך שהגיע — הגישה נסגרת מיד. תאריך עתידי — העובד ממשיך כרגיל עד אז,
+ * ונסגר לבד. בכל מקרה הוא יורד מהטיוטות ומהפעילויות שאחרי התאריך.
+ * סידור שפורסם אינו משתנה מאחורי הגב: המשמרות שנשארו בו מוחזרות ברשימה.
+ */
+export async function leave(actor, userId, { date, reason }) {
+  return withTransaction({ actorId: actor.userId }, async (tx) => {
+    const target = await assertCanClose(tx, actor, userId);
+    const closesNow = date <= today();
+
+    await tx.query(
+      `update profiles set left_on = $2, left_reason = $3,
+              status = case when $4 then 'archived'::user_status else status end
+        where id = $1`,
+      [userId, date, reason?.trim() || null, closesNow],
+    );
+
+    const drafts = await tx.query(
+      `delete from roster_assignments ra using roster_versions v
+        where v.id = ra.version_id and v.status = 'draft' and v.deleted_at is null
+          and ra.user_id = $1 and ra.assignment_date > $2 returning ra.id`,
+      [userId, date],
+    );
+    const activities = await tx.query(
+      `delete from activity_participants ap using activities a
+        where a.id = ap.activity_id and ap.user_id = $1 and a.activity_date > $2
+          and a.status in ('scheduled', 'pending_approval', 'draft') and a.deleted_at is null
+        returning ap.activity_id`,
+      [userId, date],
+    );
+    await tx.query(
+      `delete from activity_audience aa using activities a
+        where a.id = aa.activity_id and aa.audience = 'users' and aa.target_id = $1 and a.activity_date > $2`,
+      [userId, date],
+    );
+    const mentoring = await tx.query(
+      `update mentor_assignments set to_date = greatest(from_date, $2::date)
+        where (mentor_user_id = $1 or implementer_user_id = $1) and deleted_at is null
+          and (to_date is null or to_date > $2::date)
+        returning mentor_user_id`,
+      [userId, date],
+    );
+
+    const futureShifts = await tx.query(
+      `select ra.assignment_date::text as date, ra.start_time, ra.end_time, l.name as location_name,
+              s.id as site_id, s.name as site_name, v.week_start::text as week_start
+         from roster_assignments ra
+         join roster_versions v on v.id = ra.version_id
+         join locations l on l.id = ra.location_id
+         join sites s on s.id = v.site_id
+        where ra.user_id = $1 and ra.assignment_date > $2 and ra.deleted_at is null
+          and v.status = 'published' and v.deleted_at is null
+        order by ra.assignment_date`,
+      [userId, date],
+    );
+    const team = mentoring.filter((m) => m.mentor_user_id === userId).length;
+
+    tx.afterCommit(() => invalidatePrincipal());
+    return {
+      name: target.full_name,
+      closed: closesNow,
+      leftOn: date,
+      removedFromDrafts: drafts.length,
+      removedFromActivities: activities.length,
+      teamWithoutMentor: team,
+      futureShifts,
+    };
+  });
+}
+
+/** החזרת עובד לפעילות. שיוך למדריך צריך להיקבע מחדש. */
+export async function restore(actor, userId) {
+  return withTransaction({ actorId: actor.userId }, async (tx) => {
+    const target = await tx.required(
+      `select id, base_role::text as base_role from profiles where id = $1 and deleted_at is null for update`,
+      [userId], 'המשתמש המבוקש לא נמצא',
+    );
+    if (target.base_role === 'manager' && actor.baseRole !== 'manager') {
+      throw new AppError('E_FORBIDDEN', 'רק מנהל הטמעה יכול להחזיר מנהל אחר');
+    }
+    await tx.query(
+      `update profiles set status = 'active', left_on = null, left_reason = null where id = $1`,
+      [userId],
+    );
+    tx.afterCommit(() => invalidatePrincipal());
+    return { id: userId, status: 'active' };
+  });
+}
+
+/** סוגר את מי שיום העבודה האחרון שלו עבר. רץ במשימה המתוזמנת. */
+export async function closeLeavers() {
+  const rows = await query(
+    `update profiles set status = 'archived'
+      where left_on < $1::date and status = 'active' and deleted_at is null returning id`,
+    [today()],
+  );
+  if (rows.length) invalidatePrincipal();
+  return rows.length;
+}
+
 /* ───────────────────────── קליטת מטמיע ───────────────────────── */
 
 /**
@@ -317,6 +467,9 @@ export async function deactivate(actor, userId) {
  * שהמוזמן נרשם. כך אין סיסמה שעוברת דרך השרת שלנו.
  */
 export async function invite(actor, input) {
+  if (input.baseRole === 'manager' && actor.baseRole !== 'manager') {
+    throw new AppError('E_FORBIDDEN', 'רק מנהל הטמעה יכול להזמין מנהל נוסף');
+  }
   return withTransaction({ actorId: actor.userId }, async (tx) => {
     const [existing] = await tx.query(
       'select id from profiles where email = $1 and deleted_at is null',

@@ -5,6 +5,7 @@ import { notify } from '../notifications/service.js';
 import { record } from '../audit/service.js';
 import { AppError } from '../lib/errors.js';
 import { queryOne } from '../lib/db.js';
+import { allowsWide } from '../permissions/scope.js';
 
 /**
  * המסלול המלא: הערכה → שמירת הערכה עם Snapshot → חריגה → אישור → ביצוע.
@@ -314,7 +315,9 @@ export async function canDecide(principal, exceptionRow) {
     return false;
   }
   if (exceptionRow.approver_user_id === principal.userId) return true;
-  return principal.baseRole === 'manager';
+  return allowsWide(principal, 'requests', 'approve', {
+    siteId: exceptionRow.site_id, targetUserId: exceptionRow.target_user_id,
+  });
 }
 
 export { evaluate };

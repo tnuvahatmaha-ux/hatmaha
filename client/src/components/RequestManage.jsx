@@ -3,6 +3,8 @@ import { useApi, useAction } from '../lib/useApi.js';
 import { post, patch } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
 import { Modal, Field, Notice, Tag, StateView } from './ui/index.jsx';
+import { Facts, requestHours } from './Facts.jsx';
+import { DecisionButtons } from './decisions.jsx';
 import { fmtDate, fmtDateTime, dayName, STATUS_NAMES, statusTone } from '../lib/format.js';
 
 /**
@@ -51,7 +53,11 @@ export function RequestManageDialog({ request, onClose, onChanged }) {
       footer={
         mode === 'view' ? (
           <>
-            {open && <button type="button" className="btn btn-primary" onClick={() => setMode('edit')}>עריכה</button>}
+            {request.status === 'submitted' && !request.has_pending_exception && (
+              <DecisionButtons kind="requests" ids={[request.id]} name={request.user_name} small={false}
+                onDone={() => { onChanged?.(); onClose(); }} />
+            )}
+            {open && <button type="button" className="btn" onClick={() => setMode('edit')}>עריכה</button>}
             {open && <button type="button" className="btn" onClick={() => setMode('return')}>החזרה לתיקון</button>}
             {request.status !== 'cancelled' && (
               <button type="button" className="btn btn-danger" onClick={() => setMode('revoke')}>ביטול האילוץ</button>
@@ -73,19 +79,21 @@ export function RequestManageDialog({ request, onClose, onChanged }) {
         )
       }
     >
-      <dl className="grid grid-2" style={{ marginBlockEnd: 'var(--space-4)' }}>
-        <Detail label="מטמיע" value={request.user_name} />
-        <Detail label="סטטוס" value={<Tag tone={statusTone(request.status)}>{STATUS_NAMES[request.status] ?? request.status}</Tag>} />
-        <Detail label="תאריך" value={`${dayName(request.constraint_date)} ${fmtDate(request.constraint_date)}`} />
-        <Detail label="שעות" value={`${request.start_time.slice(0, 5)}–${request.end_time.slice(0, 5)}`} />
-        <Detail label="אתר" value={request.site_name ?? '—'} />
-        <Detail label="הוחלט" value={request.decided_at ? `${fmtDateTime(request.decided_at)}${request.approver_name ? ` · ${request.approver_name}` : ''}` : (request.auto_approved ? 'אוטומטית' : '—')} />
-      </dl>
-      {request.note && <Notice icon="📝"><span className="small">הערת המטמיע: {request.note}</span></Notice>}
-      {request.decision_note && <Notice icon="💬"><span className="small">הערת ההחלטה: {request.decision_note}</span></Notice>}
+      <div style={{ marginBlockEnd: 'var(--space-4)' }}>
+        <Facts rows={[
+          ['סטטוס', <Tag key="s" tone={statusTone(request.status)}>{STATUS_NAMES[request.status] ?? request.status}</Tag>],
+          ['תאריך', `${dayName(request.constraint_date)} ${fmtDate(request.constraint_date)}`],
+          ['שעות', requestHours(request.start_time, request.end_time)],
+          ['אתר', request.site_name],
+          ['פירוט', request.note || 'לא נכתב פירוט'],
+          ['הוגש', request.submitted_at && fmtDateTime(request.submitted_at)],
+          ['הוחלט', request.decided_at && [fmtDateTime(request.decided_at), request.auto_approved ? 'אוטומטית' : request.approver_name].filter(Boolean).join(', ')],
+          ['הערת ההחלטה', request.decision_note],
+        ]} />
+      </div>
 
       {mode === 'edit' && (
-        <StateView loading={types.loading} error={types.error} onRetry={types.reload}>
+        <StateView loading={types.first} error={types.error} onRetry={types.reload}>
           <Field label="סוג">
             {(props) => (
               <select {...props} value={form.constraintTypeId} onChange={(e) => setForm({ ...form, constraintTypeId: e.target.value })}>
@@ -129,10 +137,3 @@ export function RequestManageDialog({ request, onClose, onChanged }) {
     </Modal>
   );
 }
-
-const Detail = ({ label, value }) => (
-  <div>
-    <dt className="tiny muted">{label}</dt>
-    <dd style={{ margin: 0 }} className="bold small">{value}</dd>
-  </div>
-);

@@ -332,13 +332,13 @@ function AckList({ groupId, message, onClose }) {
       <p className="small muted" style={{ marginBlockStart: 0, whiteSpace: 'pre-wrap' }}>
         {message.body.length > 160 ? `${message.body.slice(0, 160)}…` : message.body}
       </p>
-      <StateView loading={list.loading} error={list.error} onRetry={list.reload}>
+      <StateView loading={list.first} error={list.error} onRetry={list.reload}>
         <h4 style={{ marginBlockEnd: 'var(--space-2)' }}>עוד לא אישרו ({pending.length})</h4>
         {pending.length ? (
           <div className="row" style={{ gap: 6 }}>
             {pending.map((m) => <Tag key={m.id} tone="warn">{m.full_name}</Tag>)}
           </div>
-        ) : <p className="small muted">כולם אישרו 🎉</p>}
+        ) : <p className="small muted">כולם אישרו</p>}
         <h4 style={{ marginBlockEnd: 'var(--space-2)' }}>אישרו ({done.length})</h4>
         {done.length ? (
           <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>

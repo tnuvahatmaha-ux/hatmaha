@@ -1,4 +1,5 @@
 import { query } from '../lib/db.js';
+import { applyTabLevels } from './tabs.js';
 
 /**
  * טעינת כל מה שמנוע ההרשאות צריך על משתמש, בשאילתה אחת, עם קאש קצר.
@@ -47,6 +48,11 @@ const SQL = `
     coalesce((select json_agg(e) from (
         select * from role_entries union all select * from grant_entries
     ) e), '[]'::json) as entries,
+    coalesce((select json_agg(json_build_object(
+        'tab', t.tab, 'level', t.level, 'site_ids', t.site_ids, 'valid_to', t.valid_to))
+      from user_tab_permissions t
+     where t.user_id = $1 and t.deleted_at is null
+       and (t.valid_to is null or t.valid_to > now())), '[]'::json) as tab_levels,
     app.user_site_ids($1)          as site_ids,
     app.user_domain_ids($1)        as domain_ids,
     app.user_sub_category_ids($1)  as sub_category_ids,
@@ -75,7 +81,7 @@ export async function loadPrincipal(userId, { fresh = false } = {}) {
     email: row.profile.email,
     baseRole: row.profile.base_role,
     status: row.profile.status,
-    entries: row.entries,
+    entries: applyTabLevels(row.entries, row.tab_levels),
     scopes: Object.freeze({
       siteIds: row.site_ids ?? [],
       domainIds: row.domain_ids ?? [],

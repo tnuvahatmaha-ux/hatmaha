@@ -1,16 +1,18 @@
 import { useState } from 'react';
+import { Download } from 'lucide-react';
 import { useApi } from '../lib/useApi.js';
 import { download } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
 import { ViewHead } from '../components/layout/AppLayout.jsx';
 import { Panel, StateView, Tag, Segmented, Empty } from '../components/ui/index.jsx';
 import { fmtDate, dayName, today, addDays, weekStartOf, STATUS_NAMES } from '../lib/format.js';
+import { ChartPanel, SERIES } from '../components/charts.jsx';
+import { ScheduleRow } from '../components/ScheduleRow.jsx';
 import { PersonReport } from '../components/PersonReport.jsx';
 import { ActivityDetailDialog } from '../components/ActivityDetail.jsx';
 
-/** דוחות: שעות, כיסוי משמרות, הכשרה, ובקשות וחריגות. */
+/** דוחות: גרף תחילה, הנתונים בלחיצה, וייצוא של שניהם. */
 export default function Reports() {
-  const toast = useToast();
   const [tab, setTab] = useState('workload');
   const [personId, setPersonId] = useState('');
   const [range, setRange] = useState({
@@ -27,7 +29,6 @@ export default function Reports() {
     <>
       <ViewHead
         title="דוחות"
-        subtitle="שעות, כיסוי משמרות, מצב הכשרה ובקשות"
         actions={
           <Segmented
             label="סוג הדוח"
@@ -44,30 +45,24 @@ export default function Reports() {
         }
       />
 
-      {tab === 'person' ? <PersonTab range={range} sites={sites} personId={personId} setPersonId={setPersonId} /> : (<>
-      <Panel title="סינון" flush>
-        <div className="panel-body row">
-          <label className="small">
-            מתאריך{' '}
-            <input type="date" value={range.from} onChange={(e) => setRange({ ...range, from: e.target.value })} style={{ width: 'auto' }} />
-          </label>
-          <label className="small">
-            עד{' '}
-            <input type="date" value={range.to} onChange={(e) => setRange({ ...range, to: e.target.value })} style={{ width: 'auto' }} />
-          </label>
-          <select value={range.siteId} onChange={(e) => setRange({ ...range, siteId: e.target.value })} aria-label="אתר" style={{ width: 'auto' }}>
-            <option value="">כל האתרים</option>
-            {(sites.data?.sites ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-          </select>
-          <select value={range.domainId} onChange={(e) => setRange({ ...range, domainId: e.target.value })} aria-label="תחום" style={{ width: 'auto' }}>
+      {tab === 'person' ? <PersonTab personId={personId} setPersonId={setPersonId} /> : (<>
+      <div className="toolbar">
+        <input type="date" value={range.from} max={range.to} onChange={(e) => e.target.value && setRange({ ...range, from: e.target.value })} aria-label="מתאריך" />
+        <input type="date" value={range.to} min={range.from} onChange={(e) => e.target.value && setRange({ ...range, to: e.target.value })} aria-label="עד תאריך" />
+        <select value={range.siteId} onChange={(e) => setRange({ ...range, siteId: e.target.value })} aria-label="אתר">
+          <option value="">כל האתרים</option>
+          {(sites.data?.sites ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+        </select>
+        {['workload', 'training'].includes(tab) && (
+          <select value={range.domainId} onChange={(e) => setRange({ ...range, domainId: e.target.value })} aria-label="תחום">
             <option value="">כל התחומים</option>
             {(domains.data?.domains ?? []).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
           </select>
-        </div>
-      </Panel>
+        )}
+      </div>
 
-      {tab === 'workload' && <Workload range={range} onExport={() => download('/api/reports/workload/export.csv', range, `דוח-שעות-${range.from}.csv`).catch(toast.error)} />}
-      {tab === 'coverage' && <Coverage range={range} />}
+      {tab === 'workload' && <Workload range={range} />}
+      {tab === 'coverage' && <Coverage range={range} sites={sites.data?.sites ?? []} />}
       {tab === 'training' && <Training range={range} />}
       {tab === 'requests' && <Requests range={range} />}
       </>)}
@@ -87,14 +82,13 @@ function PersonTab({ personId, setPersonId }) {
 
   return (
     <>
-      <Panel title="בחירת מטמיע" flush>
-        <div className="panel-body row" style={{ gap: 'var(--space-3)' }}>
+        <div className="toolbar">
           <select value={siteId} onChange={(e) => setSiteId(e.target.value)} aria-label="אתר" style={{ width: 'auto' }}>
             <option value="">כל האתרים</option>
             {(sites.data?.sites ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
           <select value={personId} onChange={(e) => setPersonId(e.target.value)} aria-label="מטמיע" style={{ width: 'auto', minWidth: 200 }}>
-            <option value="">— בחירת מטמיע —</option>
+            <option value="">בחירת מטמיע</option>
             {implementers.map((u) => <option key={u.id} value={u.id}>{u.full_name}</option>)}
           </select>
           {personId && (
@@ -102,9 +96,8 @@ function PersonTab({ personId, setPersonId }) {
               options={[{ value: 'hours', label: 'שעות והיסטוריה' }, { value: 'schedule', label: 'לו״ז נוכחי' }]} />
           )}
         </div>
-      </Panel>
       {!personId
-        ? <Empty icon="👤" title="בחר/י מטמיע כדי לראות את הדוח" />
+        ? <Empty icon="👤" title="בחירת מטמיע תציג כאן את הדוח שלו" />
         : view === 'hours' ? <PersonReport userId={personId} /> : <PersonWeek userId={personId} />}
     </>
   );
@@ -118,36 +111,13 @@ function PersonWeek({ userId }) {
   const items = schedule.data?.items ?? [];
   const days = [...new Set(items.map((i) => i.entry_date))];
   return (
-    <StateView loading={schedule.loading} error={schedule.error} onRetry={schedule.reload}
+    <StateView loading={schedule.first} error={schedule.error} onRetry={schedule.reload}
       empty={!schedule.loading && items.length === 0} emptyProps={{ icon: '🗓️', title: 'אין שיבוצים בשבועיים הקרובים' }}>
       {days.map((d) => (
-        <Panel key={d} title={`${dayName(d)} · ${fmtDate(d)}`} flush>
-          <div className="table-wrap">
-            <table className="table table-cards">
-              <tbody>
-                {items.filter((i) => i.entry_date === d).map((i) => (
-                  <tr key={`${i.kind}-${i.id}`} style={i.overlap ? { background: 'var(--danger-bg)' } : undefined}>
-                    <td data-label="שעות" className="tnum bold nowrap">
-                      {new Date(i.starts_at).toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' })}–
-                      {new Date(i.ends_at).toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' })}
-                    </td>
-                    <td data-label="מה">{i.title}</td>
-                    <td data-label="איפה" className="small">{[i.site_name, i.location_name].filter(Boolean).join(' · ') || '—'}</td>
-                    <td data-label="סוג">
-                      <Tag tone={{ shift: 'accent', activity: '', constraint: 'warn' }[i.kind]}>
-                        {{ shift: 'משמרת', activity: 'פעילות', constraint: 'אילוץ' }[i.kind]}
-                      </Tag>
-                    </td>
-                    <td>
-                      {i.kind === 'activity' && (
-                        <button type="button" className="btn btn-sm" onClick={() => setOpenActivity(i.id)}>פירוט</button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+        <Panel key={d} title={`${dayName(d)} ${fmtDate(d)}`} flush>
+          <ul className="sched-list">
+            {items.filter((i) => i.entry_date === d).map((i) => <ScheduleRow key={`${i.kind}-${i.id}`} item={i} onOpen={setOpenActivity} />)}
+          </ul>
         </Panel>
       ))}
       {openActivity && <ActivityDetailDialog activityId={openActivity} onClose={() => setOpenActivity(null)} />}
@@ -155,170 +125,136 @@ function PersonWeek({ userId }) {
   );
 }
 
-function Workload({ range, onExport }) {
+const HOURS = [
+  { key: 'shift', label: 'משמרות', color: SERIES[0] },
+  { key: 'activity', label: 'פעילויות', color: SERIES[1] },
+];
+
+function Workload({ range }) {
   const report = useApi('/api/reports/workload', range);
   const rows = report.data?.rows ?? [];
-  const totalHours = rows.reduce((sum, r) => sum + Number(r.total_hours ?? 0), 0);
+  const total = rows.reduce((sum, r) => sum + Number(r.total_hours ?? 0), 0);
 
   return (
-    <Panel
-      title="שעות לפי מטמיע"
-      subtitle="משמרות מגרסאות שפורסמו, ופעילויות מתוכננות והושלמו"
-      actions={<button type="button" className="btn btn-sm" onClick={onExport}>ייצוא CSV</button>}
-      flush
-    >
-      <StateView
-        loading={report.loading}
-        error={report.error}
-        onRetry={report.reload}
-        empty={!report.loading && rows.length === 0}
-        emptyProps={{ icon: '📊', title: 'אין נתונים בטווח שנבחר' }}
-      >
-        <div className="table-wrap">
-          <table className="table table-cards">
-            <thead>
-              <tr><th>שם</th><th>שעות משמרות</th><th>שעות פעילויות</th><th>סה״כ</th></tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => (
-                <tr key={row.user_id}>
-                  <td data-label="שם" className="bold">{row.full_name}</td>
-                  <td data-label="שעות משמרות" className="tnum">{row.shift_hours}</td>
-                  <td data-label="שעות פעילויות" className="tnum">{row.activity_hours}</td>
-                  <td data-label="סה״כ" className="tnum bold">{row.total_hours}</td>
-                </tr>
-              ))}
-            </tbody>
-            <tfoot>
-              <tr style={{ background: 'var(--surface-2)', fontWeight: 800 }}>
-                <td>סה״כ</td><td /><td />
-                <td className="tnum">{totalHours.toFixed(1)}</td>
-              </tr>
-            </tfoot>
-          </table>
-        </div>
-      </StateView>
-    </Panel>
+    <StateView loading={report.first} skeleton error={report.error} onRetry={report.reload}>
+      <ChartPanel
+        title="שעות לפי מטמיע"
+        subtitle={rows.length ? `${Math.round(total * 10) / 10} שעות בסך הכול, ${Math.round((total / rows.length) * 10) / 10} בממוצע למטמיע` : undefined}
+        rows={rows.map((r) => ({ id: r.user_id, label: r.full_name, values: { shift: Number(r.shift_hours), activity: Number(r.activity_hours) } }))}
+        series={HOURS}
+        limit={20}
+        labelName="שם"
+        data={{ path: '/api/reports/workload/export.xlsx', query: range, filename: `שעות ${range.from}.xlsx` }}
+      />
+    </StateView>
   );
 }
 
-function Coverage({ range }) {
-  const report = useApi(range.siteId ? '/api/reports/coverage' : null, range);
-  const rows = report.data?.rows ?? [];
-  const gaps = rows.filter((r) => r.gap > 0);
+const COVER = [{ key: 'assigned', label: 'משובצים', color: SERIES[0] }];
+const REQUIRED = { key: 'required', label: 'תקן' };
 
-  if (!range.siteId) {
-    return (
-      <Panel>
-        <Empty icon="🏥" title="בחר/י אתר" text="דוח הכיסוי מוצג לאתר אחד בכל פעם." />
-      </Panel>
-    );
-  }
+function Coverage({ range, sites }) {
+  // הדוח הוא לאתר אחד. בלי בחירה מוצג הראשון ברשימה.
+  const siteId = range.siteId || sites[0]?.id;
+  const params = { from: range.from, to: range.to, siteId };
+  const report = useApi(siteId ? '/api/reports/coverage' : null, params);
+  const rows = report.data?.rows ?? [];
+
+  const sumBy = (key, label) => {
+    const map = new Map();
+    for (const r of rows) {
+      const k = key(r);
+      const row = map.get(k) ?? { id: k, ...label(r), values: { assigned: 0, required: 0, gap: 0 } };
+      row.values.assigned += r.assigned;
+      row.values.required += r.required_staff;
+      row.values.gap += r.gap;
+      map.set(k, row);
+    }
+    return [...map.values()];
+  };
+  const byDay = sumBy((r) => r.date, (r) => ({ label: `${dayName(r.date)} ${fmtDate(r.date)}`, short: fmtDate(r.date) }));
+  const gaps = sumBy((r) => r.shift_type_id, (r) => ({ label: `${r.location_name}, ${r.shift_name}` }))
+    .filter((r) => r.values.gap > 0).sort((a, b) => b.values.gap - a.values.gap);
+  const missing = gaps.reduce((n, r) => n + r.values.gap, 0);
+  const file = { path: '/api/reports/coverage/export.xlsx', query: params, filename: `כיסוי משמרות ${range.from}.xlsx` };
 
   return (
-    <Panel
-      title="כיסוי משמרות"
-      subtitle="תקן כוח אדם מול מה שמשובץ בפועל, מגרסאות שפורסמו"
-      actions={gaps.length > 0 ? <Tag tone="warn">{gaps.length} משמרות בחוסר</Tag> : <Tag tone="ok">כיסוי מלא</Tag>}
-      flush
-    >
-      <StateView
-        loading={report.loading}
-        error={report.error}
-        onRetry={report.reload}
-        empty={!report.loading && rows.length === 0}
-        emptyProps={{ icon: '📊', title: 'אין נתונים בטווח שנבחר' }}
-      >
-        <div className="table-wrap">
-          <table className="table table-cards">
-            <thead>
-              <tr><th>תאריך</th><th>משמרת</th><th>תקן</th><th>משובצים</th><th>חוסר</th></tr>
-            </thead>
-            <tbody>
-              {rows.map((row, i) => (
-                <tr key={i} style={row.gap > 0 ? { background: 'var(--warn-bg)' } : undefined}>
-                  <td data-label="תאריך" className="tnum">
-                    {dayName(row.date)} {fmtDate(row.date)}
-                  </td>
-                  <td data-label="משמרת" className="bold">{row.shift_name}</td>
-                  <td data-label="תקן" className="tnum">{row.required_staff}</td>
-                  <td data-label="משובצים" className="tnum">{row.assigned}</td>
-                  <td data-label="חוסר">
-                    {row.gap > 0 ? <Tag tone="warn">{row.gap}</Tag> : <Tag tone="ok">✓</Tag>}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </StateView>
-    </Panel>
+    <StateView loading={report.first} skeleton error={report.error} onRetry={report.reload}
+      empty={!siteId} emptyProps={{ icon: '🏥', title: 'אין אתר להצגה' }}>
+      <div className="charts">
+        <ChartPanel className="span-all" type="columns" title={`כיסוי לפי יום, ${sites.find((s) => s.id === siteId)?.name ?? ''}`}
+          subtitle={rows.length ? (missing ? `חסרים ${missing} שיבוצים בטווח` : 'כל המשמרות בתקן') : undefined}
+          rows={byDay} series={COVER} target={REQUIRED} labelName="יום" data={file}
+          table={(
+            <table className="table">
+              <thead><tr><th>תאריך</th><th>מיקום</th><th>משמרת</th><th>תקן</th><th>משובצים</th><th>חוסר</th></tr></thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={`${r.date}-${r.shift_type_id}`}>
+                    <td>{dayName(r.date)} {fmtDate(r.date)}</td><td>{r.location_name}</td><td>{r.shift_name}</td>
+                    <td className="tnum">{r.required_staff}</td><td className="tnum">{r.assigned}</td>
+                    <td>{r.gap > 0 ? <Tag tone="warn">{r.gap}</Tag> : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )} />
+        {rows.length > 0 && (
+          <ChartPanel className="span-all" title="איפה חסרים אנשים" rows={gaps}
+            series={[{ key: 'gap', label: 'שיבוצים חסרים', color: SERIES[1] }]} labelName="משמרת" data={file}
+            empty="אין משמרות בחוסר בטווח הזה." />
+        )}
+      </div>
+    </StateView>
   );
 }
 
 function Training({ range }) {
-  const report = useApi('/api/reports/training', { siteId: range.siteId, domainId: range.domainId });
+  const filters = { siteId: range.siteId, domainId: range.domainId };
+  const report = useApi('/api/reports/training', filters);
   const rows = report.data?.rows ?? [];
+  const statuses = new Map();
+  for (const r of rows) {
+    const name = r.training_status ?? 'ללא סטטוס';
+    statuses.set(name, (statuses.get(name) ?? 0) + 1);
+  }
+  const file = { path: '/api/reports/training/export.xlsx', query: filters, filename: 'הכשרה.xlsx' };
 
   return (
-    <>
-    <TrainingProgress range={range} />
-    <Panel title="מצב הכשרה" subtitle="התקדמות במסלול ההכשרה לכל מטמיע" flush>
-      <StateView
-        loading={report.loading}
-        error={report.error}
-        onRetry={report.reload}
-        empty={!report.loading && rows.length === 0}
-        emptyProps={{ icon: '🎓', title: 'אין נתוני הכשרה' }}
-      >
-        <div className="table-wrap">
-          <table className="table table-cards">
-            <thead>
-              <tr><th>שם</th><th>סטטוס</th><th>הושלמו</th><th>התקדמות</th></tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => (
-                <tr key={row.user_id}>
-                  <td data-label="שם" className="bold">{row.full_name}</td>
-                  <td data-label="סטטוס">{row.training_status ? <Tag>{row.training_status}</Tag> : '—'}</td>
-                  <td data-label="הושלמו" className="tnum">{row.completed_items}/{row.total_items}</td>
-                  <td data-label="התקדמות">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <div style={{ flex: 1, height: 10, border: '2px solid var(--ink)', background: 'var(--surface)', minWidth: 80 }}>
-                        <div style={{ width: `${row.percent}%`, height: '100%', background: 'var(--primary)' }} />
-                      </div>
-                      <span className="tnum small bold">{row.percent}%</span>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </StateView>
-    </Panel>
-    </>
+    <StateView loading={report.first} skeleton error={report.error} onRetry={report.reload}>
+      <div className="charts">
+        <ChartPanel title="התקדמות במסלול" subtitle="ממוצע השלבים שאושרו" unit="%" max={100} labelName="שם" data={file}
+          rows={rows.map((r) => ({
+            id: r.user_id, label: r.full_name, values: { percent: r.percent },
+            note: `${r.completed_items} מתוך ${r.total_items} שלבים הושלמו`,
+          }))}
+          series={[{ key: 'percent', label: 'התקדמות', color: SERIES[0] }]} />
+        <ChartPanel title="מטמיעים לפי סטטוס" labelName="סטטוס" data={file}
+          rows={[...statuses].map(([label, n]) => ({ label, values: { n } })).sort((a, b) => b.values.n - a.values.n)}
+          series={[{ key: 'n', label: 'מטמיעים', color: SERIES[2] }]} />
+      </div>
+      <TrainingProgress filters={filters} />
+    </StateView>
   );
 }
 
 /** התקדמות לפי שלב: מאושר מול צפוי לפי לוח הזמנים */
-function TrainingProgress({ range }) {
+function TrainingProgress({ filters }) {
   const toast = useToast();
-  const filters = { siteId: range.siteId, domainId: range.domainId };
   const report = useApi('/api/training/report', filters);
   const rows = report.data?.rows ?? [];
   return (
     <Panel
-      title="דוח התקדמות הכשרה"
-      subtitle="לכל שלב בגאנט: אחוז מאושר מול הצפוי לפי התאריכים"
-      actions={<button type="button" className="btn btn-sm"
-        onClick={() => download('/api/training/report/export.csv', filters, 'התקדמות-הכשרה.csv').catch(toast.error)}>ייצוא CSV</button>}
+      title="שלבי ההכשרה"
+      subtitle="ההתקדמות שאושרה מול הצפוי לפי התאריכים"
+      actions={rows.length > 0 && <button type="button" className="btn btn-sm btn-ghost"
+        onClick={() => download('/api/training/report/export.csv', filters, 'התקדמות-הכשרה.csv').catch(toast.error)}><Download /> ייצוא</button>}
       flush
     >
-      <StateView loading={report.loading} error={report.error} onRetry={report.reload}
+      <StateView loading={report.first} skeleton error={report.error} onRetry={report.reload}
         empty={!report.loading && rows.length === 0}
-        emptyProps={{ icon: '🎓', title: 'עדיין אין תוכניות הכשרה', text: 'יוצרים תוכנית במסך "הכשרה".' }}>
-        <div className="table-wrap">
+        emptyProps={{ icon: '🎓', title: 'עדיין אין תוכניות הכשרה', text: 'יוצרים תוכנית במסך ״הכשרה״.' }}>
+        <div className="table-wrap" style={{ maxHeight: 520, overflow: 'auto' }}>
           <table className="table table-cards">
             <thead><tr><th>מטמיע</th><th>שלב</th><th>תאריכים</th><th>התקדמות</th><th>צפוי</th><th /></tr></thead>
             <tbody>
@@ -343,54 +279,39 @@ function TrainingProgress({ range }) {
   );
 }
 
+const DECISIONS = [
+  { key: 'approved', label: 'אושרו', color: SERIES[0] },
+  { key: 'submitted', label: 'ממתינות', color: SERIES[1] },
+  { key: 'rejected', label: 'נדחו', color: SERIES[3] },
+  { key: 'other', label: 'טיוטה או בוטלו', color: SERIES[2] },
+];
+
 function Requests({ range }) {
-  const report = useApi('/api/reports/requests', range);
+  const params = { from: range.from, to: range.to, siteId: range.siteId };
+  const report = useApi('/api/reports/requests', params);
+  const types = new Map();
+  for (const r of report.data?.requests ?? []) {
+    const row = types.get(r.type_name) ?? { label: r.type_name, values: {} };
+    const key = DECISIONS.some((d) => d.key === r.status) ? r.status : 'other';
+    row.values[key] = (row.values[key] ?? 0) + r.count;
+    types.set(r.type_name, row);
+  }
+  const exceptions = report.data?.exceptions ?? [];
+  const file = { path: '/api/reports/requests/export.xlsx', query: params, filename: `בקשות ${range.from}.xlsx` };
 
   return (
-    <StateView loading={report.loading} error={report.error} onRetry={report.reload}>
-      <Panel title="בקשות אילוץ לפי סוג וסטטוס" flush>
-        {(report.data?.requests ?? []).length === 0 ? (
-          <Empty icon="📝" title="אין בקשות בטווח שנבחר" />
-        ) : (
-          <div className="table-wrap">
-            <table className="table table-cards">
-              <thead><tr><th>סוג</th><th>סטטוס</th><th>כמות</th></tr></thead>
-              <tbody>
-                {report.data.requests.map((row, i) => (
-                  <tr key={i}>
-                    <td data-label="סוג" className="bold">{row.type_name}</td>
-                    <td data-label="סטטוס">{STATUS_NAMES[row.status] ?? row.status}</td>
-                    <td data-label="כמות" className="tnum">{row.count}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Panel>
-
-      <Panel title="חריגות — זמן עד להחלטה" flush>
-        {(report.data?.exceptions ?? []).length === 0 ? (
-          <Empty icon="⚖️" title="אין חריגות בטווח שנבחר" />
-        ) : (
-          <div className="table-wrap">
-            <table className="table table-cards">
-              <thead><tr><th>סטטוס</th><th>כמות</th><th>זמן ממוצע להחלטה</th></tr></thead>
-              <tbody>
-                {report.data.exceptions.map((row, i) => (
-                  <tr key={i}>
-                    <td data-label="סטטוס">{STATUS_NAMES[row.status] ?? row.status}</td>
-                    <td data-label="כמות" className="tnum">{row.count}</td>
-                    <td data-label="זמן ממוצע להחלטה" className="tnum">
-                      {row.avg_hours_to_decision != null ? `${row.avg_hours_to_decision} שעות` : '—'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Panel>
+    <StateView loading={report.first} skeleton error={report.error} onRetry={report.reload}>
+      <div className="charts">
+        <ChartPanel className="span-all" title="בקשות לפי סוג" rows={[...types.values()]} series={DECISIONS} labelName="סוג" data={file}
+          empty="אין בקשות בטווח הזה." />
+        <ChartPanel title="חריגות לפי החלטה" labelName="סטטוס" data={file} empty="אין חריגות בטווח הזה."
+          rows={exceptions.map((r) => ({ label: STATUS_NAMES[r.status] ?? r.status, values: { count: r.count } }))}
+          series={[{ key: 'count', label: 'חריגות', color: SERIES[2] }]} />
+        <ChartPanel title="זמן ממוצע להחלטה בחריגה" labelName="סטטוס" data={file} unit=" ש׳" empty="עדיין לא הוכרעו חריגות בטווח הזה."
+          rows={exceptions.filter((r) => r.avg_hours_to_decision != null)
+            .map((r) => ({ label: STATUS_NAMES[r.status] ?? r.status, values: { hours: Number(r.avg_hours_to_decision) } }))}
+          series={[{ key: 'hours', label: 'שעות עד החלטה', color: SERIES[0] }]} />
+      </div>
     </StateView>
   );
 }

@@ -1,9 +1,11 @@
 import { useState } from 'react';
+import { ChevronLeft, ChevronRight, Download, Plus } from 'lucide-react';
 import { useApi, useAction } from '../lib/useApi.js';
 import { download, post, patch, del } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
 import { usePermissions } from '../context/PermissionsContext.jsx';
 import { Panel, StateView, Tag, Segmented, Empty, Modal, Field } from './ui/index.jsx';
+import { ChartPanel, SERIES } from './charts.jsx';
 import { fmtDate, fmtTime, dayName, today, fmtWeekRange } from '../lib/format.js';
 
 const MONTHS = ['ינואר', 'פברואר', 'מרץ', 'אפריל', 'מאי', 'יוני', 'יולי', 'אוגוסט', 'ספטמבר', 'אוקטובר', 'נובמבר', 'דצמבר'];
@@ -29,7 +31,7 @@ const shiftMonth = (iso, n) => {
 export function PersonReport({ userId, self = false }) {
   const toast = useToast();
   const { can } = usePermissions();
-  const canFix = !self && can('implementers', 'edit');
+  const canFix = !self && can('attendance', 'edit');
   const [editing, setEditing] = useState(null);
   const [period, setPeriod] = useState('month');
   const [anchor, setAnchor] = useState(today());
@@ -42,8 +44,8 @@ export function PersonReport({ userId, self = false }) {
   const r = report.data;
   const [groupBy, setGroupBy] = useState('week');
 
-  const exportCsv = () =>
-    download('/api/reports/person/export.csv', { userId, ...range }, `דוח-שעות-${range.from}.csv`).catch(toast.error);
+  const exportFile = () =>
+    download('/api/reports/person/export.xlsx', { userId, ...range }, `דוח שעות ${range.from}.xlsx`).catch(toast.error);
 
   const byDate = new Map();
   for (const w of r?.work ?? []) (byDate.get(w.date) ?? byDate.set(w.date, { work: [], att: [], abs: [] }).get(w.date)).work.push(w);
@@ -68,15 +70,15 @@ export function PersonReport({ userId, self = false }) {
           </>
         ) : (
           <div className="row" style={{ gap: 4 }}>
-            <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, -1))} aria-label="חודש קודם">›</button>
+            <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, -1))} aria-label="חודש קודם"><ChevronRight /></button>
             <span className="bold small nowrap">{period === 'month' ? monthLabel(anchor) : `${monthLabel(shiftMonth(anchor, -2))} – ${monthLabel(anchor)}`}</span>
-            <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, 1))} aria-label="חודש הבא">‹</button>
+            <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, 1))} aria-label="חודש הבא"><ChevronLeft /></button>
           </div>
         )}
-        <button type="button" className="btn btn-sm row-end" onClick={exportCsv} disabled={!userId}>ייצוא לאקסל</button>
+        <button type="button" className="btn btn-sm row-end" onClick={exportFile} disabled={!userId}><Download /> ייצוא לאקסל</button>
       </div>
 
-      <StateView loading={report.loading} error={report.error} onRetry={report.reload}>
+      <StateView loading={report.first} error={report.error} onRetry={report.reload}>
         {r && (
           <>
             {!self && r.person && (
@@ -92,14 +94,22 @@ export function PersonReport({ userId, self = false }) {
               <Kpi label="ימי חופש / היעדרות" value={r.totals.absence_days} />
             </div>
 
-            <Panel
-              title="סיכום"
-              actions={<Segmented label="קיבוץ" value={groupBy} onChange={setGroupBy}
-                options={[{ value: 'week', label: 'לפי שבוע' }, { value: 'month', label: 'לפי חודש' }]} />}
-              flush
-            >
-              {groups.length === 0 ? <Empty icon="📊" title="אין נתונים בטווח הזה" /> : (
-                <div className="table-wrap">
+            <div className="row" style={{ marginBlockEnd: 'var(--space-3)' }}>
+              <Segmented label="קיבוץ" value={groupBy} onChange={setGroupBy}
+                options={[{ value: 'week', label: 'לפי שבוע' }, { value: 'month', label: 'לפי חודש' }]} />
+            </div>
+            <ChartPanel type="columns" title="שעות לאורך זמן" labelName={groupBy === 'week' ? 'שבוע' : 'חודש'}
+              subtitle="מתוכנן בסידור, מול מה שנרשם בנוכחות"
+              rows={groups.map((g) => ({
+                id: g.key,
+                label: groupBy === 'week' ? fmtWeekRange(g.key) : monthLabel(g.key),
+                short: groupBy === 'week' ? fmtDate(g.key) : MONTHS[Number(g.key.slice(5, 7)) - 1],
+                values: { shift: g.shift_hours, activity: g.activity_hours, actual: g.actual_hours },
+              }))}
+              series={[{ key: 'shift', label: 'משמרות', color: SERIES[0] }, { key: 'activity', label: 'פעילויות', color: SERIES[1] }]}
+              target={{ key: 'actual', label: 'בפועל' }}
+              data={{ path: '/api/reports/person/export.xlsx', query: { userId, ...range }, filename: `דוח שעות ${range.from}.xlsx` }}
+              table={(
                   <table className="table table-cards">
                     <thead>
                       <tr><th>{groupBy === 'week' ? 'שבוע' : 'חודש'}</th><th>משמרות</th><th>שעות משמרות</th><th>שעות פעילויות</th><th>סה״כ מתוכנן</th><th>בפועל</th><th>חופשים / אילוצים</th></tr>
@@ -120,12 +130,10 @@ export function PersonReport({ userId, self = false }) {
                       ))}
                     </tbody>
                   </table>
-                </div>
-              )}
-            </Panel>
+              )} />
 
-            <Panel title="פירוט יומי" subtitle="מתוכנן מול נוכחות בפועל"
-              actions={canFix && <button type="button" className="btn btn-sm" onClick={() => setEditing({})}>+ רישום נוכחות</button>}
+            <Panel title="פירוט יומי"
+              actions={canFix && <button type="button" className="btn btn-sm" onClick={() => setEditing({})}><Plus /> רישום נוכחות</button>}
               flush>
               {dates.length === 0 ? <Empty icon="🗓️" title="אין רשומות בטווח" /> : (
                 <div className="table-wrap">

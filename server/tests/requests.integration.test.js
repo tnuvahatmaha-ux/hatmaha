@@ -222,10 +222,10 @@ describeDb('בקשות אילוץ — מנוע החוקיות מקצה לקצה'
     expect(after.request.status).toBe('submitted');
   });
 
-  it('החלטה ללא נימוק נדחית', async () => {
+  it('דחייה ללא נימוק נדחית', async () => {
     const queue = await (await call('/api/exceptions?mine=true', { as: mentor.id })).json();
     const res = await call(`/api/exceptions/${queue.exceptions[0].id}/decision`, {
-      as: mentor.id, method: 'POST', body: { decision: 'approve', comment: '' },
+      as: mentor.id, method: 'POST', body: { decision: 'reject', comment: '' },
     });
     expect(res.status).toBe(400);
     expect((await res.json()).error.code).toBe('E_VALIDATION');

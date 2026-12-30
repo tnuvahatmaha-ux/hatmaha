@@ -4,6 +4,7 @@ import { logger } from '../lib/logger.js';
 import { query } from '../lib/db.js';
 import { purgeIdempotencyKeys } from '../lib/idempotency.js';
 import { expireGrants } from '../services/permissions.service.js';
+import { closeLeavers } from '../services/users.service.js';
 import { expireExceptions } from '../services/requests.service.js';
 
 /**
@@ -69,10 +70,10 @@ const JOBS = {
   /** ניקוי מפתחות אידמפוטנטיות ישנים */
   'purge-idempotency': async () => ({ removed: await purgeIdempotencyKeys(48) }),
 
-  /** נגיעה במסד, כדי שפרויקט Supabase חינמי לא ייעצר */
+  /** נגיעה במסד, כדי שפרויקט Supabase חינמי לא ייעצר. סוגר גם עובדים שסיימו. */
   'keep-alive': async () => {
     const [row] = await query('select now() as at');
-    return { at: row.at };
+    return { at: row.at, closedLeavers: await closeLeavers() };
   },
 };
 

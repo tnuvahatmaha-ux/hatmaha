@@ -30,7 +30,7 @@ export default function Messages() {
     <>
       <ViewHead
         title="הודעות"
-        subtitle={canSend ? 'הודעות, נהלים וקבצים לצוות — עם אישור קריאה' : 'הודעות מהמדריך וממנהל ההטמעה'}
+        subtitle={canSend ? 'הודעות, נהלים וקבצים לצוות, עם אישור קריאה' : 'הודעות מהמדריך וממנהל ההטמעה'}
         actions={
           canSend && (
             <button type="button" className="btn btn-primary" onClick={() => setComposing(true)}>
@@ -58,7 +58,7 @@ export default function Messages() {
       ) : tab === 'inbox' ? (
         <Panel flush>
           <StateView
-            loading={inbox.loading}
+            loading={inbox.first}
             error={inbox.error}
             onRetry={inbox.reload}
             empty={!inbox.loading && (inbox.data?.updates ?? []).length === 0}
@@ -90,7 +90,7 @@ export default function Messages() {
       ) : (
         <Panel flush>
           <StateView
-            loading={sent.loading}
+            loading={sent.first}
             error={sent.error}
             onRetry={sent.reload}
             empty={!sent.loading && (sent.data?.updates ?? []).length === 0}
@@ -149,7 +149,7 @@ export default function Messages() {
 
 function Compose({ onClose, onSent }) {
   const toast = useToast();
-  const { role } = usePermissions();
+  const { isWide } = usePermissions();
   const options = useApi('/api/updates/recipients');
   const [form, setForm] = useState({ title: '', body: '', requiresAck: true });
   const [mode, setMode] = useState('team');
@@ -164,7 +164,7 @@ function Compose({ onClose, onSent }) {
 
   const recipients = options.data?.recipients ?? [];
   const storageEnabled = options.data?.storageEnabled;
-  const teamLabel = role === 'manager' ? 'כל הצוות (מטמיעים ומדריכים)' : 'כל הצוות שלי';
+  const teamLabel = isWide('updates', 'create') ? 'כל הצוות (מטמיעים ומדריכים)' : 'כל הצוות שלי';
 
   const send = useAction(
     async () => {
@@ -221,7 +221,7 @@ function Compose({ onClose, onSent }) {
         </>
       }
     >
-      <StateView loading={options.loading} error={options.error} onRetry={options.reload}>
+      <StateView loading={options.first} error={options.error} onRetry={options.reload}>
         <Field label="למי" required>
           {() => (
             <div className="stack" style={{ gap: 10 }}>
@@ -240,7 +240,7 @@ function Compose({ onClose, onSent }) {
 
               {mode === 'team' && (
                 <span className="small muted">
-                  {teamLabel} · {recipients.filter((r) => role !== 'manager' || r.base_role !== 'manager').length} נמענים
+                  {teamLabel} · {recipients.filter((r) => !isWide('updates', 'create') || r.base_role !== 'manager').length} נמענים
                 </span>
               )}
 
@@ -409,7 +409,7 @@ function MessageDetail({ id, onClose }) {
         ) : null
       }
     >
-      <StateView loading={detail.loading} error={detail.error} onRetry={detail.reload}>
+      <StateView loading={detail.first} error={detail.error} onRetry={detail.reload}>
         {update && (
           <>
             <div className="row" style={{ marginBlockEnd: 'var(--space-4)' }}>

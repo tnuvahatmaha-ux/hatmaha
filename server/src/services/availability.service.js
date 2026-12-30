@@ -6,6 +6,8 @@ import { hhmm, windowKey, siteWindows, sitePhases, countAvailable } from './avai
 import { evaluateAndExecute } from '../rules/exceptions.js';
 import { registerAction } from '../rules/actions.js';
 import { notify } from '../notifications/service.js';
+import { siteReach } from '../permissions/scope.js';
+import { assertNotSelf } from '../lib/bulk.js';
 import { userRotation, CATEGORY_NAMES } from './rotation.js';
 
 /**
@@ -59,7 +61,7 @@ export async function window(principal, siteId) {
   const [row] = site
     ? await query(
         `select id, name, timezone, availability_max_cannot, availability_max_prefer_not,
-                availability_deadline_weekday, availability_deadline_hour
+                availability_deadline_weekday, availability_deadline_hour, availability_golive_only
            from sites where id = $1 and deleted_at is null`,
         [site],
       )
@@ -91,6 +93,8 @@ export async function window(principal, siteId) {
     days: weekDays(weekStart),
     windows,
     phases,
+    // ימי הכשרה שנעולים בלוח. חופשה או אילוץ בהם מגישים בבקשה רגילה.
+    lockedDays: row?.availability_golive_only ? trainingDays(phases) : [],
     rotation: rotation && { ...rotation, exempt: rotationExempt(rotation) },
     minimums: site ? await minimumsFor(principal.userId, site) : null,
     limits: {
@@ -101,6 +105,9 @@ export async function window(principal, siteId) {
     isOpen: !deadline || deadline.getTime() > Date.now(),
   };
 }
+
+const trainingDays = (phases) =>
+  Object.entries(phases).filter(([, period]) => period === 'training').map(([day]) => day);
 
 /** סוגי המשמרות שמטמיע בסבב אינו נדרש להיות זמין בהם השבוע */
 export function rotationExempt(rotation) {
@@ -185,7 +192,7 @@ export async function saveDraft(actor, input) {
     const weekStart = weekStartOf(input.weekStart);
 
     const site = await tx.required(
-      'select id, timezone from sites where id = $1 and deleted_at is null',
+      'select id, timezone, availability_golive_only from sites where id = $1 and deleted_at is null',
       [input.siteId],
       'האתר המבוקש לא נמצא',
     );
@@ -229,12 +236,16 @@ export async function saveDraft(actor, input) {
     const cells = rotation
       ? applyRotation(input.cells ?? [], await siteWindows(tx.query, site.id, weekStart), rotation)
       : (input.cells ?? []);
+    // נאכף גם כאן ולא רק בלוח: ביום הכשרה נעול אין סימון זמינות
+    const locked = new Set(site.availability_golive_only
+      ? trainingDays(await sitePhases(tx.query, site.id, weekStart)) : []);
 
     // המטריצה נערכת כיחידה אחת, ולכן התאים מוחלפים במלואם
     await tx.query('delete from availability_cells where declaration_id = $1', [declarationId]);
 
     for (const cell of cells) {
       if (cell.value === 'can') continue; // "יכול" הוא ברירת המחדל — לא נשמר
+      if (locked.has(cell.date)) continue;
       await tx.query(
         `insert into availability_cells (declaration_id, cell_date, start_time, end_time, value, note)
          values ($1, $2, $3, $4, $5::avail_value, $6)`,
@@ -498,30 +509,42 @@ async function notifyApprovers(tx, decl, violations) {
   });
 }
 
-/** החלטת מנהל על הגשה שחרגה */
+/** החלטה על הגשה: גם הגשה תקינה, ולא רק כזו שחרגה מהמכסות */
 export async function decide(actor, declarationId, { decision, comment, traceId }) {
   return withTransaction({ actorId: actor.userId, traceId }, async (tx) => {
     const decl = await tx.lock('availability_declarations', declarationId);
     if (!decl || decl.deleted_at) throw new AppError('E_NOT_FOUND', 'ההצהרה המבוקשת לא נמצאה');
 
-    if (decl.status !== 'pending_approval') {
+    assertNotSelf(actor, decl.user_id);
+    if (decl.superseded_at) throw new AppError('E_READ_ONLY', 'ההצהרה הוחלפה בגרסה חדשה');
+    if (decl.status === 'draft') throw new AppError('E_STATE', 'הזמינות עוד לא הוגשה');
+    if (!['ok', 'pending_approval'].includes(decl.status)) {
       return { declarationId, status: decl.status, alreadyDecided: true };
     }
-    if (!comment?.trim()) throw new AppError('E_VALIDATION', 'החלטה מחייבת נימוק');
+    const note = comment?.trim() || null;
+    if (decision === 'reject' && !note) throw new AppError('E_VALIDATION', 'דחייה מחייבת נימוק');
 
     const status = decision === 'approve' ? 'approved' : 'rejected';
     await tx.query(
       `update availability_declarations
           set status = $2::avail_status, decided_by = $3, decided_at = now(), decision_note = $4
         where id = $1`,
-      [declarationId, status, actor.userId, comment.trim()],
+      [declarationId, status, actor.userId, note],
+    );
+
+    // חריגה פתוחה על אותה הגשה הוכרעה יחד איתה, ואינה נשארת תלויה בתור
+    await tx.query(
+      `update exception_requests
+          set status = $2::exception_status, approver_user_id = $3, decided_at = now(), decision_comment = $4
+        where subject_type = 'availability' and subject_id = $1 and status = 'pending'`,
+      [declarationId, status, actor.userId, `הוכרע יחד עם הזמינות${note ? `: ${note}` : ''}`],
     );
 
     await notify(tx, {
       typeCode: 'availability_decided',
       recipientIds: [decl.user_id],
       title: decision === 'approve' ? 'הצהרת הזמינות אושרה' : 'הצהרת הזמינות נדחתה',
-      body: comment.trim(),
+      body: note ?? `הזמינות לשבוע ${decl.week_start} אושרה`,
       entityType: 'availability_declarations',
       entityId: declarationId,
     });
@@ -531,12 +554,21 @@ export async function decide(actor, declarationId, { decision, comment, traceId 
 }
 
 /** תור ההגשות שחורגות — מסך "בקשות ואישורים" של המנהל */
-export async function pending(principal) {
-  const isManager = principal.baseRole === 'manager';
+/**
+ * תור ההגשות. בלי all — רק מה שחרג וממתין לאישור; עם all — גם הגשות תקינות
+ * מהשבוע הנוכחי והלאה, כדי שאפשר יהיה לאשר או לדחות גם אותן.
+ */
+export async function pending(principal, { all = false } = {}) {
+  const sites = siteReach(principal, 'availability', 'approve');
   return query(
     `select d.id, d.user_id, d.site_id, d.week_start, d.revision, d.submitted_at,
+            d.status::text as status, d.note,
             p.full_name as user_name, s.name as site_name,
             d.max_cannot_snapshot, d.max_prefer_not_snapshot,
+            coalesce((select json_agg(json_build_object('date', c.cell_date, 'startTime', c.start_time,
+                                                        'endTime', c.end_time, 'value', c.value)
+                                      order by c.cell_date, c.start_time)
+              from availability_cells c where c.declaration_id = d.id and c.value <> 'can'), '[]') as cells,
             (select count(*)::int from availability_cells c
               where c.declaration_id = d.id and c.value = 'cannot') as cannot_count,
             (select count(*)::int from availability_cells c
@@ -549,9 +581,10 @@ export async function pending(principal) {
        from availability_declarations d
        join profiles p on p.id = d.user_id
        join sites s on s.id = d.site_id
-      where d.status = 'pending_approval' and d.deleted_at is null and d.superseded_at is null
+      where d.deleted_at is null and d.superseded_at is null
+        and (d.status = 'pending_approval' or ($4 and d.status = 'ok' and d.week_start > current_date - 7))
         and ($1 or d.site_id = any($2::uuid[]) or d.user_id = any($3::uuid[]))
-      order by d.submitted_at`,
-    [isManager, principal.scopes.siteIds, principal.scopes.assignedUserIds],
+      order by d.status = 'pending_approval' desc, d.submitted_at`,
+    [sites === null, sites ?? [], principal.scopes.assignedUserIds, all],
   );
 }

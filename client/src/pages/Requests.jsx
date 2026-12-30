@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Lock, Plus } from 'lucide-react';
 import { useApi, useAction } from '../lib/useApi.js';
 import { get, post, put, patch, newIdempotencyKey } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
@@ -7,6 +8,7 @@ import { ViewHead } from '../components/layout/AppLayout.jsx';
 import {
   Panel, StateView, Tag, Notice, Field, Modal, Segmented, Empty,
 } from '../components/ui/index.jsx';
+import { Facts, requestHours } from '../components/Facts.jsx';
 import {
   fmtDate, fmtDateTime, fmtWeekRange, dayName, dayShort, today, addDays,
   AVAIL_VALUES, STATUS_NAMES, statusTone,
@@ -26,7 +28,6 @@ export default function Requests() {
     <>
       <ViewHead
         title="בקשות וזמינות"
-        subtitle="הצהרת זמינות לשבוע הבא, ובקשות חופשה ואילוצי שעות"
         actions={
           <Segmented
             label="מעבר בין בקשות לזמינות"
@@ -119,8 +120,12 @@ function AvailabilityTab() {
 
   const willNeedApproval = overCannot || overPreferNot || mandatoryCannot.length > 0;
 
+  /** ימי הכשרה שהאתר לא אוסף בהם זמינות */
+  const lockedDays = win?.lockedDays ?? [];
+  const allLocked = !!win?.days?.length && lockedDays.length === win.days.length;
+
   /** משמרות "זמין" לפי סוג — אותה ספירה שהשרת עושה בבדיקת המינימום */
-  const available = useMemo(() => countAvailable(win?.windows ?? [], cells), [win, cells]);
+  const available = useMemo(() => countAvailable(win?.windows ?? [], cells, win?.lockedDays ?? []), [win, cells]);
 
   /** סבב שבועי: הסוג של המטמיע השבוע נעול על "יכול", והסוגים האחרים בסבב לא נדרשים */
   const rotation = win?.rotation ?? null;
@@ -131,7 +136,7 @@ function AvailabilityTab() {
 
   /** לחיצה מחליפה בין יכול → מעדיף שלא → לא יכול → יכול */
   const cycle = (date, windowKeyValue) => {
-    if (readOnly) return;
+    if (readOnly || lockedDays.includes(date)) return;
     if (rotationLock(win.windows.find((w) => w.key === windowKeyValue) ?? {})) return;
     const key = `${date}|${windowKeyValue}`;
     const order = ['can', 'prefer_not', 'cannot'];
@@ -147,7 +152,7 @@ function AvailabilityTab() {
       .filter(([key]) => {
         const [date, range] = key.split('|');
         const w = win.windows.find((x) => x.key === range);
-        return w && activeOn(w, date) && !rotationLock(w);
+        return w && activeOn(w, date) && !rotationLock(w) && !lockedDays.includes(date);
       })
       .map(([key, value]) => {
         const [date, range] = key.split('|');
@@ -202,7 +207,7 @@ function AvailabilityTab() {
   const busy = saveDraft.busy || submit.busy || runPreview.busy;
 
   return (
-    <StateView loading={window.loading} error={window.error} onRetry={window.reload}>
+    <StateView loading={window.first} error={window.error} onRetry={window.reload}>
       {sites.length > 1 && (
         <Panel title="אתר">
           <Field label="הזמינות מוגשת לאתר">
@@ -236,7 +241,7 @@ function AvailabilityTab() {
       ) : (
         <Panel
           title={`זמינות לשבוע ${fmtWeekRange(win.weekStart)}`}
-          subtitle="כל עמודה היא טווח שעות שקיים באחד המיקומים באתר. לחיצה על תא מחליפה בין יכול, מעדיף שלא, ולא יכול"
+          subtitle="לחיצה על תא מחליפה בין יכול, מעדיף שלא ולא יכול"
           actions={
             current && (
               <Tag tone={statusTone(current.status)}>
@@ -271,11 +276,17 @@ function AvailabilityTab() {
           )}
 
           {rotation && (
-            <Notice icon="🔄" title={`השבוע את/ה בסבב ${rotation.categories.map((c) => CATEGORY_NAMES[c]).join(' / ')}`}>
+            <Notice icon="ℹ" title={`השבוע את/ה בסבב ${rotation.categories.map((c) => CATEGORY_NAMES[c]).join(' / ')}`}>
               {rotation.locations.map((l) => l.locationName).join(', ')} עובד/ת במתכונת שבוע־שבוע.
               יש להיות זמין/ה בכל משמרות ה{rotation.categories.map((c) => CATEGORY_NAMES[c]).join(' / ')} השבוע
               {rotation.exempt.length > 0 && `, ואין צורך לסמן זמינות ל${rotation.exempt.map((c) => CATEGORY_NAMES[c]).join(' ול')}`}.
               להיעדרות יש להגיש בקשת אילוץ.
+            </Notice>
+          )}
+
+          {lockedDays.length > 0 && (
+            <Notice icon="🔒" title={allLocked ? 'השבוע הזה כולו ימי הכשרה' : 'ימי ההכשרה נעולים'}>
+              זמינות מוגשת רק לימי העלייה לאוויר. לחופשה או לאילוץ ביום הכשרה מגישים בקשה בלשונית ״בקשות אילוץ״.
             </Notice>
           )}
 
@@ -288,6 +299,7 @@ function AvailabilityTab() {
             cells={cells}
             onCycle={cycle}
             readOnly={readOnly}
+            locked={lockedDays}
             lockOf={rotationLock}
           />
 
@@ -350,7 +362,7 @@ function AvailabilityTab() {
             )}
           </Field>
 
-          {!readOnly && (
+          {!readOnly && !allLocked && (
             <div className="row mt-3">
               <button type="button" className="btn" onClick={() => runPreview.run()} disabled={busy}>
                 {runPreview.busy ? 'בודק…' : 'בדיקה לפני שליחה'}
@@ -370,7 +382,7 @@ function AvailabilityTab() {
 
       <Panel title="היסטוריית הגשות" flush>
         <StateView
-          loading={declarations.loading}
+          loading={declarations.first}
           error={declarations.error}
           onRetry={declarations.reload}
           empty={!declarations.loading && (declarations.data?.declarations ?? []).length === 0}
@@ -408,15 +420,16 @@ function AvailabilityTab() {
   );
 }
 
-const CATEGORY_NAMES = { morning: 'בוקר', afternoon: 'צהריים', night: 'לילה', weekend: 'סוף שבוע' };
+const CATEGORY_NAMES = { morning: 'בוקר', afternoon: 'ערב', night: 'לילה', weekend: 'סוף שבוע' };
 const PHASE_NAMES = { training: 'הכשרה', golive: 'עלייה לאוויר', support: 'ליווי' };
 const isWeekend = (date) => [5, 6].includes(new Date(`${date}T12:00:00Z`).getUTCDay());
 const activeOn = (w, date) => !w.days || w.days.includes(date);
 
-function countAvailable(windows, cells) {
+function countAvailable(windows, cells, locked) {
   const out = { morning: 0, afternoon: 0, night: 0, weekend: 0 };
   for (const w of windows) {
     for (const day of w.days ?? []) {
+      if (locked.includes(day)) continue;
       if ((cells[`${day}|${w.key}`] ?? 'can') !== 'can') continue;
       if (w.category in out) out[w.category] += 1;
       if (isWeekend(day)) out.weekend += 1;
@@ -444,7 +457,7 @@ function QuotaBar({ minimums, available, exempt = [] }) {
   );
 }
 
-function AvailabilityGrid({ days, phases, windows, cells, onCycle, readOnly, lockOf = () => null }) {
+function AvailabilityGrid({ days, phases, windows, cells, onCycle, readOnly, locked = [], lockOf = () => null }) {
   return (
     <div
       className="avail-grid"
@@ -466,7 +479,7 @@ function AvailabilityGrid({ days, phases, windows, cells, onCycle, readOnly, loc
 
       {days.map((date) => (
         <Row key={date} date={date} phase={phases[date]} showPhase={new Set(Object.values(phases)).size > 1}
-          windows={windows} cells={cells} onCycle={onCycle} readOnly={readOnly} lockOf={lockOf} />
+          windows={windows} cells={cells} onCycle={onCycle} readOnly={readOnly} locked={locked.includes(date)} lockOf={lockOf} />
       ))}
     </div>
   );
@@ -477,7 +490,7 @@ const ROTATION_LOCKS = {
   exempt: { glyph: '·', label: 'לא נדרש השבוע (סבב שבועי)' },
 };
 
-function Row({ date, phase, showPhase, windows, cells, onCycle, readOnly, lockOf }) {
+function Row({ date, phase, showPhase, windows, cells, onCycle, readOnly, locked, lockOf }) {
   return (
     <>
       <div className="avail-day" role="rowheader">
@@ -492,6 +505,14 @@ function Row({ date, phase, showPhase, windows, cells, onCycle, readOnly, lockOf
             <button key={w.key} type="button" className="avail-cell" disabled
               aria-label={`${dayName(date)} ${fmtDate(date)}, ${w.startTime}–${w.endTime}: אין משמרת ביום הזה`}>
               <span aria-hidden="true">—</span>
+            </button>
+          );
+        }
+        if (locked) {
+          return (
+            <button key={w.key} type="button" className="avail-cell" disabled title="יום הכשרה, לא נדרשת זמינות"
+              aria-label={`${dayName(date)} ${fmtDate(date)}, ${w.startTime}–${w.endTime}: יום הכשרה, נעול`}>
+              <Lock size={14} aria-hidden="true" />
             </button>
           );
         }
@@ -572,13 +593,13 @@ function ConstraintsTab() {
         title="הבקשות שלי"
         actions={
           <button type="button" className="btn btn-primary btn-sm" onClick={() => setShowForm(true)}>
-            + בקשה חדשה
+            <Plus /> בקשה חדשה
           </button>
         }
         flush
       >
         <StateView
-          loading={requests.loading}
+          loading={requests.first}
           error={requests.error}
           onRetry={requests.reload}
           empty={!requests.loading && (requests.data?.requests ?? []).length === 0}
@@ -635,6 +656,7 @@ function ConstraintsTab() {
 function RequestRow({ request, onChanged, onFix }) {
   const toast = useToast();
   const [confirming, setConfirming] = useState(false);
+  const [open, setOpen] = useState(false);
   const returned = request.status === 'draft' && request.returned_at;
 
   const cancel = useAction(
@@ -652,11 +674,9 @@ function RequestRow({ request, onChanged, onFix }) {
   return (
     <>
       <tr>
-        <td data-label="סוג" className="bold">{request.type_name}</td>
-        <td data-label="תאריך" className="tnum">{fmtDate(request.constraint_date)}</td>
-        <td data-label="שעות" className="tnum">
-          {request.start_time.slice(0, 5)}–{request.end_time.slice(0, 5)}
-        </td>
+        <td data-label="סוג"><button type="button" className="link bold" onClick={() => setOpen(true)}>{request.type_name}</button></td>
+        <td data-label="תאריך">{dayName(request.constraint_date)} <span className="tnum">{fmtDate(request.constraint_date)}</span></td>
+        <td data-label="שעות">{requestHours(request.start_time, request.end_time)}</td>
         <td data-label="סטטוס">
           {returned
             ? <Tag tone="warn">הוחזר לתיקון</Tag>
@@ -690,6 +710,26 @@ function RequestRow({ request, onChanged, onFix }) {
         </td>
       </tr>
 
+
+      {open && (
+        <tr>
+          <td colSpan={6} style={{ padding: 0, border: 'none' }}>
+            <Modal title={`${request.type_name} · ${dayName(request.constraint_date)} ${fmtDate(request.constraint_date)}`} onClose={() => setOpen(false)}
+              footer={<button type="button" className="btn" onClick={() => setOpen(false)}>סגירה</button>}>
+              <Facts rows={[
+                ['סטטוס', <Tag key="s" tone={returned ? 'warn' : statusTone(request.status)}>{returned ? 'הוחזר לתיקון' : STATUS_NAMES[request.status] ?? request.status}</Tag>],
+                ['שעות', requestHours(request.start_time, request.end_time)],
+                ['אתר', request.site_name],
+                ['פירוט', request.note],
+                ['הוגש', request.submitted_at && fmtDateTime(request.submitted_at)],
+                ['הוחלט', request.decided_at && [fmtDateTime(request.decided_at), request.auto_approved ? 'אוטומטית' : request.approver_name].filter(Boolean).join(', ')],
+                ['הערת ההחלטה', request.decision_note],
+                ['מה לתקן', returned && request.return_note],
+              ]} />
+            </Modal>
+          </td>
+        </tr>
+      )}
 
       {confirming && (
         <tr>
@@ -771,6 +811,9 @@ function ConstraintForm({ onClose, onSaved, existing }) {
     { onError: (err) => toast.error(err) },
   );
 
+  const type = types.data?.items?.find((t) => t.id === form.constraintTypeId);
+  const noteMissing = !!type?.requires_note && !form.note.trim();
+
   // בלי סוג בקשה אין מה לבדוק או לשלוח — הכפתורים נעולים עד שהטופס נטען
   const notReady = types.loading || !!types.error || !form.constraintTypeId;
 
@@ -791,7 +834,7 @@ function ConstraintForm({ onClose, onSaved, existing }) {
             type="button"
             className="btn btn-primary"
             onClick={() => submit.run()}
-            disabled={notReady || submit.busy || check.busy || preview?.willBe === 'blocked'}
+            disabled={notReady || noteMissing || submit.busy || check.busy || preview?.willBe === 'blocked'}
           >
             {submit.busy ? 'שולח…' : 'שליחה'}
           </button>
@@ -802,7 +845,7 @@ function ConstraintForm({ onClose, onSaved, existing }) {
         </>
       }
     >
-      <StateView loading={types.loading} error={types.error} onRetry={types.reload}>
+      <StateView loading={types.first} error={types.error} onRetry={types.reload}>
         {sites.length > 1 && (
           <Field label="אתר" required hint="מדיניות האישור נקבעת לפי האתר">
             {(props) => (
@@ -813,7 +856,7 @@ function ConstraintForm({ onClose, onSaved, existing }) {
           </Field>
         )}
 
-        <Field label="סוג הבקשה" required>
+        <Field label="סוג הבקשה" required hint={type?.approval_mode === 'auto' ? 'מאושרת אוטומטית אם אין חריגה מהכללים' : 'עוברת לאישור המדריך או המנהל'}>
           {(props) => (
             <select
               {...props}
@@ -862,7 +905,7 @@ function ConstraintForm({ onClose, onSaved, existing }) {
           </Field>
         </div>
 
-        <Field label="הערה" hint="מה שיעזור למנהל להבין את הבקשה">
+        <Field label="פירוט הבקשה" required={type?.requires_note} hint="מי שמאשר רואה את הפירוט הזה ליד הבקשה">
           {(props) => (
             <textarea {...props} value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
           )}

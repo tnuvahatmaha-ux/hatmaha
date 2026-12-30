@@ -1,6 +1,9 @@
 import { query, withTransaction } from '../lib/db.js';
 import { AppError } from '../lib/errors.js';
-import { today, zonedLocalToUtc } from '../lib/time.js';
+import { addDays, today, zonedLocalToUtc } from '../lib/time.js';
+import { notify } from '../notifications/service.js';
+import { assertNotSelf } from '../lib/bulk.js';
+import { peopleFilter, peopleReach, reachIds } from '../permissions/scope.js';
 
 /**
  * נוכחות: כניסה ויציאה בלחיצה.
@@ -13,6 +16,7 @@ import { today, zonedLocalToUtc } from '../lib/time.js';
 const SELECT = `
   select ar.id, ar.user_id, ar.site_id, ar.work_date, ar.clock_in_at, ar.clock_out_at,
          ar.roster_assignment_id, ar.note, ar.source, ar.row_version,
+         ar.status, ar.decision_note, ar.decided_at,
          round((extract(epoch from (coalesce(ar.clock_out_at, now()) - ar.clock_in_at)) / 3600.0)::numeric, 2) as hours,
          s.name as site_name,
          ra.starts_at as planned_start, ra.ends_at as planned_end
@@ -34,7 +38,7 @@ async function plannedToday(run, userId, date) {
         and v.status = 'published' and v.deleted_at is null
      union all
      select 'activity', a.id, a.site_id, a.starts_at, a.ends_at,
-            coalesce(nullif(btrim(a.title), ''), at.name_he), l.name
+            coalesce(nullif(btrim(a.title), ''), at.name_he), coalesce(nullif(btrim(a.location_text), ''), l.name)
        from activities a
        join activity_participants ap on ap.activity_id = a.id and ap.user_id = $1
        join activity_types at on at.id = a.activity_type_id
@@ -52,7 +56,155 @@ export async function myToday(principal) {
     query(`${SELECT} and ar.user_id = $1 and ar.clock_out_at is null`, [principal.userId]),
     query(`${SELECT} and ar.user_id = $1 and ar.work_date = $2 order by ar.clock_in_at`, [principal.userId, date]),
   ]);
-  return { date, planned, open: open[0] ?? null, records };
+  // דיווחים בדיעבד שעוד ממתינים, וכאלה שנדחו בשבוע האחרון
+  const retro = await query(
+    `${SELECT} and ar.user_id = $1 and ar.source = 'retro'
+       and (ar.status = 'pending' or (ar.status = 'rejected' and ar.decided_at > now() - interval '7 days'))
+     order by ar.work_date desc limit 20`,
+    [principal.userId],
+  );
+  return { date, planned, open: open[0] ?? null, records, retro, retroFrom: addDays(date, -RETRO_DAYS) };
+}
+
+/** כמה ימים אחורה מטמיע רשאי לדווח */
+const RETRO_DAYS = 31;
+
+/**
+ * דיווח שעות בדיעבד: שכחתי לסמן כניסה או יציאה.
+ * הדיווח ממתין לאישור ואינו נספר בשעות עד שאושר. דיווח חדש לאותן שעות
+ * מחליף דיווח שעדיין ממתין.
+ */
+export async function reportRetro(actor, { date, startTime, endTime, note }) {
+  const now = today();
+  if (date > now) throw new AppError('E_VALIDATION', 'אי אפשר לדווח על יום שעוד לא היה');
+  if (date < addDays(now, -RETRO_DAYS)) {
+    throw new AppError('E_VALIDATION', `אפשר לדווח עד ${RETRO_DAYS} ימים אחורה. לתאריך מוקדם יותר יש לפנות למנהל`);
+  }
+  const inAt = zonedLocalToUtc(date, startTime);
+  // משמרת לילה נגמרת למחרת
+  const outAt = zonedLocalToUtc(endTime <= startTime ? addDays(date, 1) : date, endTime);
+  if (outAt > new Date()) throw new AppError('E_VALIDATION', 'שעת הסיום עוד לא הגיעה');
+
+  return withTransaction({ actorId: actor.userId }, async (tx) => {
+    const clashes = await tx.query(
+      `select id, status, clock_out_at from attendance_records
+        where user_id = $1 and deleted_at is null and status <> 'rejected'
+          and clock_in_at < $3 and coalesce(clock_out_at, 'infinity') > $2`,
+      [actor.userId, inAt, outAt],
+    );
+    // כניסה בלי יציאה באותן שעות: זה בדיוק מה שהדיווח בא לתקן
+    const open = clashes.find((c) => c.status === 'approved' && !c.clock_out_at);
+    if (clashes.some((c) => c.status === 'approved' && c.clock_out_at)) {
+      throw new AppError('E_CONFLICT', 'כבר רשומה נוכחות מאושרת בשעות האלה');
+    }
+    for (const c of clashes) {
+      if (c === open) continue;
+      await tx.query('update attendance_records set deleted_at = now(), deleted_by = $2 where id = $1', [c.id, actor.userId]);
+    }
+
+    const planned = (await plannedToday(tx.query, actor.userId, date)).filter((p) => p.kind === 'shift')
+      .sort((a, b) => Math.abs(new Date(a.starts_at) - inAt) - Math.abs(new Date(b.starts_at) - inAt))[0];
+    const [row] = await tx.query(
+      `insert into attendance_records
+         (user_id, site_id, work_date, clock_in_at, clock_out_at, roster_assignment_id, note, source, status)
+       values ($1, coalesce($2, (select site_id from site_assignments where user_id = $1 and deleted_at is null
+                                    and span @> $3::date limit 1)),
+               $3, $4, $5, $6, $7, 'retro', 'pending') returning id`,
+      [actor.userId, planned?.site_id ?? null, date, inAt, outAt, planned?.id ?? null, note ?? null],
+    );
+
+    const approvers = await tx.query(
+      `select id from profiles where base_role = 'manager' and status = 'active' and deleted_at is null
+       union select app.primary_mentor_of($1)`,
+      [actor.userId],
+    );
+    await notify(tx, {
+      typeCode: 'request_submitted',
+      recipientIds: approvers.map((a) => a.id),
+      title: 'דיווח שעות בדיעבד ממתין לאישור',
+      body: `${actor.fullName} · ${date.split('-').reverse().join('.')} · ${startTime.slice(0, 5)}–${endTime.slice(0, 5)}`,
+      entityType: 'attendance_records',
+      entityId: row.id,
+      payload: { url: '/approvals?tab=hours' },
+    });
+    const [out] = await tx.query(`${SELECT} and ar.id = $1`, [row.id]);
+    return out;
+  });
+}
+
+/** ביטול דיווח שעוד ממתין, על ידי מי שדיווח */
+export async function cancelRetro(actor, id) {
+  return withTransaction({ actorId: actor.userId }, async (tx) => {
+    const rows = await tx.query(
+      `update attendance_records set deleted_at = now(), deleted_by = $2
+        where id = $1 and user_id = $2 and source = 'retro' and status = 'pending' and deleted_at is null
+        returning id`,
+      [id, actor.userId],
+    );
+    if (!rows.length) throw new AppError('E_NOT_FOUND', 'הדיווח לא נמצא, או שכבר הוכרע');
+    return { id };
+  });
+}
+
+/** הדיווחים שממתינים, בטווח של מי שמוסמך לאשר */
+export async function pending(principal) {
+  const params = [principal.userId, principal.baseRole];
+  const filter = peopleFilter(peopleReach(principal, 'attendance', 'approve'), 'ar.user_id', params);
+  return query(
+    `select ar.id, ar.user_id, p.full_name, ar.work_date::text as work_date, ar.clock_in_at, ar.clock_out_at,
+            ar.note, ar.created_at, s.name as site_name,
+            round((extract(epoch from (ar.clock_out_at - ar.clock_in_at)) / 3600.0)::numeric, 2) as hours,
+            ra.starts_at as planned_start, ra.ends_at as planned_end
+       from attendance_records ar
+       join profiles p on p.id = ar.user_id
+       left join sites s on s.id = ar.site_id
+       left join roster_assignments ra on ra.id = ar.roster_assignment_id
+      where ar.status = 'pending' and ar.deleted_at is null
+        and (ar.user_id <> $1 or $2 = 'manager') and ${filter}
+      order by ar.work_date, p.full_name`,
+    params,
+  );
+}
+
+export async function decideRetro(actor, id, { decision, comment }) {
+  return withTransaction({ actorId: actor.userId }, async (tx) => {
+    const row = await tx.lock('attendance_records', id);
+    if (!row || row.deleted_at) throw new AppError('E_NOT_FOUND', 'הדיווח לא נמצא');
+    assertNotSelf(actor, row.user_id);
+    if (row.status !== 'pending') return { id, status: row.status, alreadyDecided: true };
+
+    const approved = decision === 'approve';
+    if (approved) {
+      const clash = await tx.query(
+        `select id, clock_out_at from attendance_records
+          where user_id = $1 and id <> $2 and deleted_at is null and status = 'approved'
+            and clock_in_at < $4 and coalesce(clock_out_at, 'infinity') > $3`,
+        [row.user_id, id, row.clock_in_at, row.clock_out_at],
+      );
+      if (clash.some((c) => c.clock_out_at)) {
+        throw new AppError('E_CONFLICT', 'כבר רשומה נוכחות מאושרת בשעות האלה');
+      }
+      // כניסה שנשארה פתוחה מוחלפת בדיווח המלא
+      for (const c of clash) {
+        await tx.query('update attendance_records set deleted_at = now(), deleted_by = $2 where id = $1', [c.id, actor.userId]);
+      }
+    }
+    await tx.query(
+      `update attendance_records
+          set status = $2, decided_by = $3, decided_at = now(), decision_note = $4 where id = $1`,
+      [id, approved ? 'approved' : 'rejected', actor.userId, comment || null],
+    );
+    await notify(tx, {
+      typeCode: 'request_decided',
+      recipientIds: [row.user_id],
+      title: approved ? 'דיווח השעות אושר' : 'דיווח השעות נדחה',
+      body: comment || `הדיווח ליום ${String(row.work_date).split('-').reverse().join('.')}`,
+      entityType: 'attendance_records',
+      entityId: id,
+      payload: { url: '/attendance' },
+    });
+    return { id, status: approved ? 'approved' : 'rejected' };
+  });
 }
 
 export async function clockIn(actor, { note } = {}) {
@@ -132,7 +284,7 @@ export async function upsertByManager(actor, { id, userId, clockIn, clockOut, no
     if (id) {
       const [row] = await tx.query(
         `update attendance_records
-            set clock_in_at = $2, clock_out_at = $3, note = $4, source = 'manager',
+            set clock_in_at = $2, clock_out_at = $3, note = $4, source = 'manager', status = 'approved',
                 work_date = $5
           where id = $1 and deleted_at is null returning id`,
         [id, inAt, outAt, note ?? null, clockIn.slice(0, 10)],
@@ -173,12 +325,8 @@ const GRACE_MIN = 5;
 const r2 = (n) => Math.round(n * 100) / 100;
 const minutesBetween = (a, b) => Math.round((new Date(b) - new Date(a)) / 60000);
 
-/** מי בטווח של הקורא: מנהל — כולם, מדריך — הוא והמשויכים אליו, מטמיע — עצמו */
-function scopeIds(principal) {
-  if (principal.baseRole === 'manager') return null;
-  if (['implementer', 'lead'].includes(principal.baseRole)) return [principal.userId];
-  return [principal.userId, ...(principal.scopes.assignedUserIds ?? [])];
-}
+/** מי בטווח של הקורא, לפי ההרשאה ללשונית הנוכחות. null = כולם */
+const scopeIds = (principal) => reachIds(principal, 'attendance', 'view');
 
 /** האנשים בדוח: מי שמשובץ / מדווח נוכחות, בטווח של הקורא */
 export async function peopleInScope(principal, { siteId, userId } = {}) {
@@ -194,7 +342,7 @@ export async function peopleInScope(principal, { siteId, userId } = {}) {
               where sa.user_id = p.id and sa.site_id = $2 and sa.deleted_at is null))
         and ($3::uuid is null or p.id = $3)
       order by p.full_name`,
-    [scopeIds(principal), siteId ?? null, userId ?? null],
+    [await scopeIds(principal), siteId ?? null, userId ?? null],
   );
 }
 
@@ -230,6 +378,7 @@ async function computeDays(userIds, from, to) {
       `select ar.id, ar.user_id, ar.work_date::text as date, ar.clock_in_at, ar.clock_out_at, ar.note, ar.source
          from attendance_records ar
         where ar.user_id = any($1::uuid[]) and ar.deleted_at is null and ar.work_date between $2 and $3
+          and ar.status = 'approved'
         order by ar.clock_in_at`,
       [userIds, from, to],
     ),

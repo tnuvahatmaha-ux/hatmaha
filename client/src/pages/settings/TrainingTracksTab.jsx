@@ -1,3 +1,4 @@
+import { X } from 'lucide-react';
 import { useState } from 'react';
 import { useApi, useAction } from '../../lib/useApi.js';
 import { post, put, del } from '../../lib/api.js';
@@ -16,12 +17,12 @@ export default function TrainingTracksTab() {
     <>
       <Panel
         title="תבניות הכשרה"
-        subtitle="שלבי ההכשרה ומשך כל שלב — הבסיס לגאנט האישי של כל מטמיע"
+        subtitle="שלבי ההכשרה ומשך כל שלב, הבסיס לגאנט האישי של כל מטמיע"
         actions={<button type="button" className="btn btn-primary btn-sm" onClick={() => setEditing({ name: '', items: [] })}>+ תבנית חדשה</button>}
         flush
       >
         <StateView
-          loading={tracks.loading}
+          loading={tracks.first}
           error={tracks.error}
           onRetry={tracks.reload}
           empty={!tracks.loading && (tracks.data?.tracks ?? []).length === 0}
@@ -125,7 +126,7 @@ function TrackForm({ track, onClose, onSaved }) {
             <span className="small muted nowrap">ימים</span>
             <button type="button" className="btn btn-sm btn-icon" onClick={() => move(index, -1)} disabled={index === 0} aria-label="למעלה">↑</button>
             <button type="button" className="btn btn-sm btn-icon" onClick={() => move(index, 1)} disabled={index === items.length - 1} aria-label="למטה">↓</button>
-            <button type="button" className="btn btn-sm btn-icon" onClick={() => setItems(items.filter((_, i) => i !== index))} aria-label="הסרה">✕</button>
+            <button type="button" className="btn btn-sm btn-icon" onClick={() => setItems(items.filter((_, i) => i !== index))} aria-label="הסרה"><X /></button>
           </div>
         ))}
       </div>

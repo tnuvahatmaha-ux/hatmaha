@@ -6,9 +6,10 @@ import { validate } from '../middleware/validate.js';
 import { withIdempotency } from '../lib/idempotency.js';
 import { setETag } from '../lib/etag.js';
 import { uuid, dateStr, timeStr, idParam } from '../schemas/common.schema.js';
+import { decideFor, isWide } from '../permissions/scope.js';
+import { assertAllowed, decisionsBody, eachItem } from '../lib/bulk.js';
 import * as svc from '../services/requests.service.js';
 import { query } from '../lib/db.js';
-import { decide } from '../permissions/engine.js';
 import { AppError } from '../lib/errors.js';
 import { rejectManagerSelfSubmission } from '../middleware/rejectManagerSelfSubmission.js';
 
@@ -62,7 +63,8 @@ requestsRouter.get(
   async (req, res) => {
     const request = await svc.get(req.params.id);
     // מטמיע רואה רק בקשות של עצמו, גם אם יש לו צפייה ברמת האתר
-    if (['implementer', 'lead'].includes(req.user.baseRole) && request.user_id !== req.user.userId) {
+    if (['implementer', 'lead'].includes(req.user.baseRole) && request.user_id !== req.user.userId
+        && !isWide(req.user, 'requests')) {
       throw new AppError('E_NOT_FOUND', 'הבקשה המבוקשת לא נמצאה');
     }
     setETag(res, request);
@@ -109,6 +111,25 @@ requestsRouter.post(
   },
 );
 
+/** אישור או דחייה של כמה בקשות יחד. כל בקשה נשמרת בנפרד. */
+requestsRouter.post(
+  '/decisions',
+  requirePermission('requests', 'approve'),
+  validate({ body: decisionsBody }),
+  async (req, res) => {
+    const { ids, decision, comment } = req.body;
+    const result = await withIdempotency(req, 'requests.decisions', async () => ({
+      status: 200,
+      body: await eachItem(ids, async (id) => {
+        const [row] = await query('select user_id, site_id from constraint_requests where id = $1', [id]);
+        await assertAllowed(req.user, 'requests', 'approve', row && { targetUserId: row.user_id, siteId: row.site_id });
+        return svc.decide(req.user, id, { decision, comment, traceId: req.traceId });
+      }),
+    }));
+    res.status(result.status).json(result.body);
+  },
+);
+
 requestsRouter.post(
   '/:id/decision',
   requirePermission('requests', 'approve', targetScope),
@@ -142,7 +163,7 @@ requestsRouter.patch(
     }),
   }),
   async (req, res) => {
-    const canApprove = decide(req.user, 'requests', 'approve', req.permissionCtx).allowed;
+    const canApprove = (await decideFor(req.user, 'requests', 'approve', req.permissionCtx)).allowed;
     res.json({ request: await svc.update(req.user, req.params.id, req.body, { canApprove }) });
   },
 );

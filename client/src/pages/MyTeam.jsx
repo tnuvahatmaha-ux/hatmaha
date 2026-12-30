@@ -10,10 +10,10 @@ export default function MyTeam() {
 
   return (
     <>
-      <ViewHead title="הצוות שלי" subtitle="המטמיעים שמשויכים אליך, והמצב שלהם" />
+      <ViewHead title="הצוות שלי" />
 
       <StateView
-        loading={team.loading}
+        loading={team.first}
         error={team.error}
         onRetry={team.reload}
         empty={!team.loading && (team.data?.team ?? []).length === 0}
@@ -87,7 +87,7 @@ function TeamMember({ person }) {
 
         <h3 style={{ marginBlockEnd: 'var(--space-2)' }}>הלו״ז הקרוב</h3>
         <StateView
-          loading={schedule.loading}
+          loading={schedule.first}
           error={schedule.error}
           onRetry={schedule.reload}
           empty={!schedule.loading && (schedule.data?.items ?? []).length === 0}

@@ -9,10 +9,14 @@ import { get } from './api.js';
  *
  * @param {string|null} path  null משהה את הטעינה (למשל עד שנבחר אתר)
  * @param {object} [query]
+ *
+ * data נשאר בזמן רענון, ולכן מסך שמציג אותו לא נעלם ולא קופץ למעלה:
+ * first מסמן טעינה בלי שום דבר להציג, ו-refreshing — רענון ברקע.
  */
 export function useApi(path, query) {
   const [state, setState] = useState({ data: null, loading: !!path, error: null });
   const requestId = useRef(0);
+  const loadedPath = useRef(null);
 
   // השוואה לפי תוכן, כדי שאובייקט query חדש בכל רינדור לא יפיל לולאה
   const queryKey = JSON.stringify(query ?? null);
@@ -24,12 +28,17 @@ export function useApi(path, query) {
     }
 
     const id = ++requestId.current;
-    setState((s) => ({ ...s, loading: true, error: null }));
+    // נתיב אחר הוא תוכן אחר: לא מציגים את הישן תחת הכותרת החדשה
+    const samePath = loadedPath.current === path;
+    setState((s) => ({ data: samePath ? s.data : null, loading: true, error: null }));
 
     try {
       const data = await get(path, query);
       // תשובה של בקשה שהוחלפה בינתיים נזרקת, כדי שלא תדרוס חדשה יותר
-      if (id === requestId.current) setState({ data, loading: false, error: null });
+      if (id === requestId.current) {
+        loadedPath.current = path;
+        setState({ data, loading: false, error: null });
+      }
     } catch (error) {
       if (id === requestId.current) setState({ data: null, loading: false, error });
     }
@@ -40,7 +49,12 @@ export function useApi(path, query) {
     load();
   }, [load]);
 
-  return { ...state, reload: load, setData: (data) => setState((s) => ({ ...s, data })) };
+  return {
+    ...state,
+    first: state.loading && !state.data,
+    refreshing: state.loading && !!state.data,
+    reload: load, setData: (data) => setState((s) => ({ ...s, data })),
+  };
 }
 
 /**

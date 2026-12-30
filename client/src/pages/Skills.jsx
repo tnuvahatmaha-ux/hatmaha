@@ -4,6 +4,7 @@ import { useApi, useAction } from '../lib/useApi.js';
 import { post, put, del, download } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
 import { usePermissions } from '../context/PermissionsContext.jsx';
+import { ChartPanel, SERIES } from '../components/charts.jsx';
 import { ViewHead } from '../components/layout/AppLayout.jsx';
 import { Panel, StateView, Tag, Notice, Field, Modal, Segmented, Empty, ConfirmDialog } from '../components/ui/index.jsx';
 import { fmtDateFull } from '../lib/format.js';
@@ -34,7 +35,6 @@ export default function Skills() {
     <>
       <ViewHead
         title="סקילומטר"
-        subtitle="דירוג הידע של משתמשי הקצה באתר — לפי תחומים ונושאים, בכמה סבבים"
         actions={
           <select value={siteId} onChange={(e) => setSiteId(e.target.value)} aria-label="בחירת אתר"
             style={{ width: 'auto', minWidth: 180 }}>
@@ -50,8 +50,8 @@ export default function Skills() {
           value={tab}
           onChange={setTab}
           options={[
-            { value: 'fill', label: 'מילוי ותוצאות' },
-            { value: 'progress', label: 'התקדמות' },
+            { value: 'fill', label: 'מילוי' },
+            { value: 'results', label: 'תוצאות והתקדמות' },
             ...(isManager
               ? [
                   { value: 'rounds', label: 'סבבים' },
@@ -63,10 +63,10 @@ export default function Skills() {
         />
       </div>
 
-      <StateView loading={sites.loading} error={sites.error} onRetry={sites.reload}
+      <StateView loading={sites.first} error={sites.error} onRetry={sites.reload}
         empty={!sites.loading && !siteId} emptyProps={{ icon: '🏥', title: 'אין אתר זמין' }}>
-        {siteId && tab === 'fill' && <FillTab siteId={siteId} />}
-        {siteId && tab === 'progress' && <ProgressTab siteId={siteId} />}
+        {siteId && tab === 'fill' && <FillTab key={siteId} siteId={siteId} onGo={setTab} />}
+        {siteId && tab === 'results' && <ResultsTab key={siteId} siteId={siteId} />}
         {siteId && tab === 'rounds' && <RoundsTab siteId={siteId} />}
         {tab === 'topics' && <TopicsTab />}
         {siteId && tab === 'users' && <EndUsersTab siteId={siteId} />}
@@ -79,7 +79,7 @@ export default function Skills() {
    מילוי — טבלה של משתמשים × נושאים
    ========================================================================== */
 
-function FillTab({ siteId }) {
+function FillTab({ siteId, onGo }) {
   const toast = useToast();
   const { can } = usePermissions();
   const rounds = useApi('/api/skills/rounds', { siteId });
@@ -87,6 +87,8 @@ function FillTab({ siteId }) {
   const [roundId, setRoundId] = useState('');
   const [domainId, setDomainId] = useState('');
   const [noteFor, setNoteFor] = useState(null);
+  const [editRound, setEditRound] = useState(null);
+  const manages = can('skills', 'manage');
 
   useEffect(() => {
     if (!list.length) return;
@@ -136,11 +138,32 @@ function FillTab({ siteId }) {
     { onError: (err) => toast.error(err) },
   );
 
-  if (!rounds.loading && list.length === 0) {
+  const openRound = useAction(
+    async () => {
+      const round = list.find((r) => r.id === roundId);
+      await post('/api/skills/rounds', {
+        id: round.id, siteId, name: round.name, status: 'open',
+        opensOn: round.opens_on ?? null, closesOn: round.closes_on ?? null, topicIds: round.topic_ids,
+      });
+      toast.success('הסבב פתוח למילוי, והמטמיעים קיבלו התראה');
+      rounds.reload();
+      sheet.reload();
+    },
+    { onError: (err) => toast.error(err) },
+  );
+
+  const roundForm = editRound && (
+    <RoundForm siteId={siteId} round={editRound.id ? editRound : null} defaultStatus="open"
+      onClose={() => setEditRound(null)} onSaved={() => { setEditRound(null); rounds.reload(); sheet.reload(); }} />
+  );
+
+  if (!rounds.first && !rounds.error && list.length === 0) {
     return (
       <Panel>
-        <Empty icon="📝" title="עדיין לא נפתח סבב סקילומטר באתר"
-          text={can('skills', 'manage') ? 'פתחו סבב בלשונית "סבבים" ובחרו את הנושאים שלו.' : 'כשמנהל ההטמעה יפתח סבב, הוא יופיע כאן.'} />
+        <Empty icon="📝" title="עדיין לא נפתח סבב באתר הזה"
+          text={manages ? 'סבב כולל את הנושאים שמדרגים. אחרי שפותחים אותו אפשר להתחיל למלא.' : 'כשמנהל ההטמעה יפתח סבב, הוא יופיע כאן.'} />
+        {manages && <div className="row" style={{ justifyContent: 'center', paddingBlockEnd: 24 }}><button type="button" className="btn btn-primary" onClick={() => setEditRound({})}><Plus /> פתיחת סבב</button></div>}
+        {roundForm}
       </Panel>
     );
   }
@@ -190,16 +213,15 @@ function FillTab({ siteId }) {
               <div className="progress"><span style={{ width: `${pct}%` }} /></div>
             </div>
 
-            {!data.canEdit && (
+            {data.lockReason && (
               <div style={{ padding: '0 20px' }}>
-                <Notice icon="🔒">{data.round.status === 'closed' ? 'הסבב נסגר — הציונים לקריאה בלבד.' : 'הסבב עוד לא נפתח למילוי.'}</Notice>
+                <LockNotice sheet={data} manages={manages} busy={openRound.busy} onOpen={() => openRound.run()}
+                  onRound={() => setEditRound(list.find((r) => r.id === roundId))} onGo={onGo} />
               </div>
             )}
 
             {data.users.length === 0 || data.topics.length === 0 ? (
-              <Empty icon="👤"
-                title={data.topics.length === 0 ? 'אין נושאים בסבב הזה לתחומים שלך' : 'אין משתמשי קצה בתחומים שלך באתר'}
-                text="מנהל ההטמעה מגדיר נושאים ומשתמשי קצה במסך הסקילומטר." />
+              !data.lockReason && <Empty icon="👤" title="אין מה למלא בתחום הזה" />
             ) : (
               <div className="table-wrap" style={{ maxHeight: '70vh' }}>
                 <table className="skill-table">
@@ -261,6 +283,8 @@ function FillTab({ siteId }) {
         )}
       </StateView>
 
+      {roundForm}
+
       {noteFor && (
         <NoteDialog
           roundId={roundId}
@@ -273,6 +297,24 @@ function FillTab({ siteId }) {
       )}
     </>
   );
+}
+
+/** למה אי אפשר למלא, ומה עושים עם זה */
+function LockNotice({ sheet, manages, busy, onOpen, onRound, onGo }) {
+  const { counts = {} } = sheet;
+  const act = (label, onClick) => manages && <button type="button" className="btn btn-sm btn-primary mt-3" onClick={onClick} disabled={busy}>{label}</button>;
+  const texts = {
+    draft: ['הסבב עדיין בטיוטה', manages ? 'עד שפותחים אותו אף אחד לא יכול למלא ציונים.' : 'המילוי ייפתח כשמנהל ההטמעה יפתח את הסבב.', act('פתיחת הסבב למילוי', onOpen)],
+    closed: ['הסבב נסגר', 'הציונים מוצגים לקריאה בלבד.', act('פתיחה מחדש', onOpen)],
+    no_topics: ['אין נושאים בסבב', manages ? 'בוחרים את הנושאים שמדרגים בסבב הזה.' : 'מנהל ההטמעה עדיין לא בחר נושאים לסבב.', act('בחירת נושאים', onRound)],
+    no_users: ['אין משתמשי קצה באתר', manages ? 'מוסיפים את העובדים שמדרגים, אחד־אחד או בהדבקה מאקסל.' : 'מנהל ההטמעה עדיין לא הוסיף את העובדים שמדרגים.', act('הוספת משתמשי קצה', () => onGo('users'))],
+    no_domain: ['לא משויך לך תחום', 'מדרגים רק את התחומים שלך. צריך לבקש ממנהל ההטמעה לשייך לך תחום.'],
+    no_match: ['אין התאמה בין הנושאים למשתמשים', counts.users_without_domain > 0
+      ? `ל־${counts.users_without_domain} משתמשי קצה אין תחום, ולכן אין להם נושאים לדרג.`
+      : 'הנושאים בסבב שייכים לתחומים אחרים מאלה של משתמשי הקצה.', act('שיוך תחומים למשתמשים', () => onGo('users'))],
+  };
+  const [title, text, action] = texts[sheet.lockReason] ?? [];
+  return <Notice tone={sheet.lockReason === 'closed' ? undefined : 'warn'} icon="🔒" title={title}><div>{text}</div>{action}</Notice>;
 }
 
 function ScorePicker({ value, disabled, label, onPick }) {
@@ -307,7 +349,7 @@ function NoteDialog({ roundId, user, initial, readOnly, onClose, onSaved }) {
   );
   return (
     <Modal
-      title={`הערה — ${user.full_name}`}
+      title={`הערה: ${user.full_name}`}
       onClose={onClose}
       width={520}
       footer={!readOnly && (
@@ -341,7 +383,7 @@ function RoundsTab({ siteId }) {
   const duplicate = useAction(
     async (round) => {
       const { round: copy } = await post(`/api/skills/rounds/${round.id}/duplicate`, {});
-      toast.success(`נוצר "${copy.name}" — בטיוטה, עם אותם נושאים ובלי ציונים`);
+      toast.success(`נוצר "${copy.name}" בטיוטה, עם אותם נושאים ובלי ציונים`);
       rounds.reload();
     },
     { onError: (err) => toast.error(err) },
@@ -354,7 +396,7 @@ function RoundsTab({ siteId }) {
       actions={<button type="button" className="btn btn-sm btn-primary" onClick={() => setEditing({})}><Plus size={15} /> סבב חדש</button>}
       flush
     >
-      <StateView loading={rounds.loading} error={rounds.error} onRetry={rounds.reload}
+      <StateView loading={rounds.first} error={rounds.error} onRetry={rounds.reload}
         empty={!rounds.loading && (rounds.data?.rounds ?? []).length === 0}
         emptyProps={{ icon: '📝', title: 'עדיין אין סבבים', text: 'סבב ראשון נפתח בדרך כלל בשבוע הראשון אחרי העלייה לאוויר.' }}>
         <div className="table-wrap">
@@ -393,14 +435,14 @@ function RoundsTab({ siteId }) {
   );
 }
 
-function RoundForm({ siteId, round, onClose, onSaved }) {
+function RoundForm({ siteId, round, defaultStatus = 'draft', onClose, onSaved }) {
   const toast = useToast();
   const topics = useApi('/api/skills/topics');
   const [form, setForm] = useState({
     name: round?.name ?? '',
     opensOn: round?.opens_on ?? '',
     closesOn: round?.closes_on ?? '',
-    status: round?.status ?? 'draft',
+    status: round?.status ?? defaultStatus,
     topicIds: round?.topic_ids ?? null,
   });
 
@@ -414,7 +456,7 @@ function RoundForm({ siteId, round, onClose, onSaved }) {
         id: round?.id, siteId, name: form.name, status: form.status,
         opensOn: form.opensOn || null, closesOn: form.closesOn || null, topicIds: selected,
       });
-      toast.success(form.status === 'open' && round?.status !== 'open' ? 'הסבב נפתח — המטמיעים קיבלו התראה' : 'הסבב נשמר');
+      toast.success(form.status === 'open' && round?.status !== 'open' ? 'הסבב נפתח, והמטמיעים קיבלו התראה' : 'הסבב נשמר');
       onSaved();
     },
     { onError: (err) => toast.error(err) },
@@ -438,7 +480,7 @@ function RoundForm({ siteId, round, onClose, onSaved }) {
       }
     >
       <Field label="שם הסבב" required>
-        {(props) => <input {...props} type="text" value={form.name} placeholder="למשל: סבב 1 — שבוע ראשון אחרי העלייה"
+        {(props) => <input {...props} type="text" value={form.name} placeholder="למשל: סבב 1, שבוע ראשון אחרי העלייה"
           onChange={(e) => setForm({ ...form, name: e.target.value })} />}
       </Field>
       <div className="grid grid-2">
@@ -449,7 +491,7 @@ function RoundForm({ siteId, round, onClose, onSaved }) {
           {(props) => <input {...props} type="date" value={form.closesOn} onChange={(e) => setForm({ ...form, closesOn: e.target.value })} />}
         </Field>
       </div>
-      <Field label="סטטוס">
+      <Field label="סטטוס" hint="אפשר למלא ציונים רק בסבב פתוח">
         {() => (
           <Segmented label="סטטוס הסבב" value={form.status} onChange={(status) => setForm({ ...form, status })}
             options={[{ value: 'draft', label: 'טיוטה' }, { value: 'open', label: 'פתוח למילוי' }, { value: 'closed', label: 'סגור' }]} />
@@ -458,7 +500,7 @@ function RoundForm({ siteId, round, onClose, onSaved }) {
 
       <Field label={`נושאים בסבב (${selected.length})`}>
         {() => (
-          <StateView loading={topics.loading} error={topics.error}
+          <StateView loading={topics.first} error={topics.error}
             empty={!topics.loading && all.length === 0}
             emptyProps={{ icon: '📝', title: 'אין נושאים', text: 'הגדירו נושאים בלשונית "נושאים".' }}>
             <div className="stack" style={{ gap: 12 }}>
@@ -530,7 +572,7 @@ function TopicsTab() {
 
   return (
     <>
-      <Panel title="הוספת נושאים" subtitle="שורה לכל נושא — אפשר להדביק רשימה מאקסל">
+      <Panel title="הוספת נושאים" subtitle="שורה לכל נושא. אפשר להדביק רשימה מאקסל">
         <div className="grid grid-2">
           <Field label="תחום" required>
             {(props) => (
@@ -557,8 +599,8 @@ function TopicsTab() {
         </button>
       </Panel>
 
-      <Panel title={`נושאים — ${domain?.name ?? ''}`} flush>
-        <StateView loading={topics.loading} error={topics.error} onRetry={topics.reload}
+      <Panel title={`נושאים: ${domain?.name ?? ''}`} flush>
+        <StateView loading={topics.first} error={topics.error} onRetry={topics.reload}
           empty={!topics.loading && (topics.data?.topics ?? []).length === 0}
           emptyProps={{ icon: '📝', title: 'אין עדיין נושאים לתחום הזה' }}>
           <div className="table-wrap">
@@ -624,7 +666,7 @@ function TopicDialog({ topic, domains, onClose, onSaved }) {
 
   return (
     <Modal
-      title={`עריכת נושא — ${topic.name}`}
+      title={`עריכת נושא: ${topic.name}`}
       onClose={onClose}
       width={520}
       footer={
@@ -761,7 +803,7 @@ function EndUsersTab({ siteId }) {
         actions={<button type="button" className="btn btn-sm btn-primary" onClick={() => setEditing({})}><Plus size={15} /> משתמש</button>}
         flush
       >
-        <StateView loading={users.loading} error={users.error} onRetry={users.reload}
+        <StateView loading={users.first} error={users.error} onRetry={users.reload}
           empty={!users.loading && (users.data?.endUsers ?? []).length === 0}
           emptyProps={{ icon: '👤', title: 'עדיין לא יובאו משתמשי קצה לאתר' }}>
           <div className="table-wrap">
@@ -894,8 +936,64 @@ function EndUserDialog({ siteId, user, domains, onClose, onSaved }) {
 }
 
 /* ==========================================================================
-   התקדמות — ממוצע לכל משתמש בכל סבב, כולל סבבים שנסגרו
+   תוצאות: גרפים של סבב אחד, ואחריהם ההתקדמות לאורך הסבבים
    ========================================================================== */
+
+function ResultsTab({ siteId }) {
+  const [roundId, setRoundId] = useState('');
+  const { can } = usePermissions();
+  const summary = useApi('/api/skills/summary', { siteId, roundId: roundId || undefined });
+  const data = summary.data;
+  const exported = can('skills', 'export');
+  const file = data?.round && exported && { path: `/api/skills/rounds/${data.round.id}/export.xlsx`, filename: `סקילומטר - ${data.round.name}.xlsx` };
+
+  return (
+    <>
+      <StateView loading={summary.first} skeleton error={summary.error} onRetry={summary.reload}
+        empty={!data?.round} emptyProps={{ icon: '📈', title: 'עדיין אין תוצאות להציג', text: 'הגרפים יופיעו אחרי שיפתחו סבב ראשון וימלאו בו ציונים.' }}>
+        {data?.round && (
+          <>
+            <div className="toolbar">
+              <select value={data.round.id} onChange={(e) => setRoundId(e.target.value)} aria-label="סבב">
+                {(data.rounds ?? [data.round]).map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+              </select>
+              <span className="muted small">{data.completion}% מהציונים מולאו</span>
+            </div>
+            <div className="charts">
+              <ChartPanel title="ממוצע לפי תחום" subtitle="ציון 1 עד 4" labelName="תחום" max={4} data={file}
+                rows={data.domains.map((d) => ({ label: d.domain, values: { avg: d.avg }, note: `${d.users} משתמשים` }))}
+                series={[{ key: 'avg', label: 'ממוצע', color: SERIES[0] }]} empty="עדיין אין ציונים בסבב הזה." />
+              <ChartPanel title="כמה שולטים בחומר" subtitle="מספר הדירוגים בכל ציון" labelName="ציון" data={file}
+                rows={data.distribution.some((d) => d.count) ? data.distribution.map((d) => ({ label: `${d.score}, ${SCORE_LABELS[d.score]}`, values: { count: d.count } })) : []}
+                series={[{ key: 'count', label: 'דירוגים', color: SERIES[2] }]} empty="עדיין אין ציונים בסבב הזה." />
+              <ChartPanel className="span-all" title="נושאים, מהחלש לחזק" labelName="נושא" max={4} data={file}
+                rows={data.topics.map((t) => ({ id: t.id, label: t.name, values: { avg: t.avg }, note: [t.domain, `${t.rated} דירוגים`].filter(Boolean).join(', ') }))}
+                series={[{ key: 'avg', label: 'ממוצע', color: SERIES[1] }]} empty="עדיין אין ציונים בסבב הזה." />
+            </div>
+          </>
+        )}
+      </StateView>
+      <ProgressTab siteId={siteId} />
+    </>
+  );
+}
+
+/** ממוצע לכל תחום בכל סבב. יותר מארבעה תחומים: ממוצע אחד של כולם. */
+function trendOf(rounds, users) {
+  const names = [...new Set(users.map((u) => u.domain_name ?? 'ללא תחום'))];
+  const split = names.length <= SERIES.length;
+  const series = split
+    ? names.map((name, i) => ({ key: name, label: name, color: SERIES[i] }))
+    : [{ key: 'all', label: 'כל התחומים', color: SERIES[0] }];
+  const rows = rounds.map((r, i) => ({
+    id: r.id, label: r.name,
+    values: Object.fromEntries(series.map((s) => {
+      const vals = users.filter((u) => !split || (u.domain_name ?? 'ללא תחום') === s.key).map((u) => u.rounds[i]?.avg).filter((v) => v != null);
+      return [s.key, vals.length ? Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 100) / 100 : null];
+    })),
+  })).filter((r) => Object.values(r.values).some((v) => v != null));
+  return { rows, series: series.filter((s) => rows.some((r) => r.values[s.key] != null)) };
+}
 
 function ProgressTab({ siteId }) {
   const toast = useToast();
@@ -908,15 +1006,23 @@ function ProgressTab({ siteId }) {
   const rounds = data.data?.rounds ?? [];
   const users = data.data?.users ?? [];
 
+  const trend = trendOf(rounds, users);
+
   const exportFile = useAction(
     () => download('/api/skills/progress.xlsx', params, 'סקילומטר - התקדמות.xlsx'),
     { onError: (err) => toast.error(err) },
   );
 
   return (
+    <>
+    {trend.rows.length > 1 && (
+      <ChartPanel type="lines" title="התקדמות בין סבבים" subtitle="ציון ממוצע, 1 עד 4" labelName="סבב" min={1} max={4}
+        rows={trend.rows} series={trend.series}
+        data={can('skills', 'export') && { path: '/api/skills/progress.xlsx', query: params, filename: 'סקילומטר - התקדמות.xlsx' }} />
+    )}
     <Panel
-      title="התקדמות לפי משתמשים"
-      subtitle="הממוצע של כל משתמש בכל סבב — גם בסבבים שנסגרו. לחיצה על שורה מציגה פירוט לפי נושא"
+      title="כל משתמש בכל סבב"
+      subtitle="לחיצה על שורה מציגה פירוט לפי נושא"
       actions={
         <div className="row" style={{ gap: 8 }}>
           <select value={domainId} onChange={(e) => setDomainId(e.target.value)} aria-label="סינון לפי תחום" style={{ width: 'auto' }}>
@@ -932,7 +1038,7 @@ function ProgressTab({ siteId }) {
       }
       flush
     >
-      <StateView loading={data.loading} error={data.error} onRetry={data.reload}
+      <StateView loading={data.first} error={data.error} onRetry={data.reload}
         empty={!data.loading && (rounds.length === 0 || users.length === 0)}
         emptyProps={{ icon: '📈', title: rounds.length === 0 ? 'עדיין אין סבבים שנפתחו' : 'אין משתמשי קצה בתחומים האלה' }}>
         <div className="table-wrap" style={{ maxHeight: '70vh' }}>
@@ -959,6 +1065,7 @@ function ProgressTab({ siteId }) {
         </div>
       </StateView>
     </Panel>
+    </>
   );
 }
 

@@ -1,3 +1,4 @@
+import { X } from 'lucide-react';
 import { useState } from 'react';
 import { useApi, useAction } from '../../lib/useApi.js';
 import { post, put } from '../../lib/api.js';
@@ -55,7 +56,7 @@ export default function LocationTypesTab() {
       </div>
 
       <StateView
-        loading={types.loading}
+        loading={types.first}
         error={types.error}
         onRetry={types.reload}
         empty={!types.loading && (types.data?.locationTypes ?? []).length === 0}
@@ -174,7 +175,7 @@ function LocationTypeCard({ type, onChanged }) {
                     aria-label={`הסרת ${shift.name}`}
                     style={{ border: 'none', background: 'transparent', cursor: 'pointer', padding: '0 2px' }}
                   >
-                    ✕
+                    <X />
                   </button>
                 </span>
               ))}

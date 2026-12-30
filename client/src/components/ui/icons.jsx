@@ -1,4 +1,5 @@
 import {
+  Link2, FolderOpen, ScrollText, TrendingUp, Library, RefreshCw,
   AlertTriangle, Info, Lock, Building2, Clock, MapPin, Scale, Coffee, AlarmClock, FlaskConical,
   Puzzle, Rocket, CalendarDays, KeyRound, Mail, FileText, User, Moon, Check, OctagonX, Hourglass,
   X, Inbox, WifiOff, Home, LayoutDashboard, Calendar, Users, GraduationCap, ClipboardList,
@@ -16,9 +17,11 @@ import {
 const BY_GLYPH = {
   '⚠': AlertTriangle, '⚠️': AlertTriangle, 'ℹ': Info, '🔒': Lock, '🔐': KeyRound,
   '🏥': Building2, '🕐': Clock, '⏰': AlarmClock, '📍': MapPin, '⚖️': Scale, '☕': Coffee,
-  '🧪': FlaskConical, '🧩': Puzzle, '🚀': Rocket, '🗓️': CalendarDays, '📧': Mail, '📝': FileText,
+  '🧪': FlaskConical, '🔗': Link2, '🧩': Puzzle, '🚀': Rocket, '🗓️': CalendarDays, '📧': Mail, '📝': FileText,
   '👤': User, '🌙': Moon, '✓': Check, '✕': X, '⛔': OctagonX, '⏳': Hourglass, '📭': Inbox,
-  '📡': WifiOff, '💬': MessageSquare, '✨': Sparkles,
+  '📡': WifiOff, '📊': BarChart3, '📄': FileText, '💬': MessageSquare, '✨': Sparkles,
+  '🗂️': FolderOpen, '📋': ClipboardList, '📜': ScrollText, '👥': Users, '🔔': Bell, '🔑': KeyRound,
+  '📈': TrendingUp, '📚': Library, '🔄': RefreshCw, '✅': CheckCircle2, '🎓': GraduationCap,
 };
 
 export function GlyphIcon({ value, size = 18 }) {

@@ -4,14 +4,16 @@ import { requireAuth } from '../middleware/requireAuth.js';
 import { requirePermission } from '../middleware/requirePermission.js';
 import { validate } from '../middleware/validate.js';
 import { query } from '../lib/db.js';
-import { uuid, dateStr, idParam } from '../schemas/common.schema.js';
+import { uuid, dateStr, timeStr, idParam } from '../schemas/common.schema.js';
+import { withIdempotency } from '../lib/idempotency.js';
+import { assertAllowed, decisionsBody, eachItem } from '../lib/bulk.js';
 import * as svc from '../services/attendance.service.js';
 import { sendCsv } from '../lib/csv.js';
 import { recordExport } from '../audit/service.js';
 
 /**
- * נוכחות. כניסה ויציאה — לעצמי; צפייה — לפי ה-Scope של הלו״ז (מטמיע: עצמו,
- * מדריך: המשויכים אליו, מנהל: כולם); תיקון ידני — מי שרשאי לערוך מטמיעים.
+ * נוכחות. כניסה, יציאה ודיווח בדיעבד — לעצמי; צפייה, תיקון ואישור — לפי
+ * ההרשאה ללשונית הנוכחות (מטמיע: עצמו, מדריך: המשויכים אליו, מנהל: כולם).
  */
 export const attendanceRouter = Router();
 attendanceRouter.use(requireAuth);
@@ -22,22 +24,81 @@ const noteBody = z.object({ note: z.string().trim().max(500).nullish() });
 
 attendanceRouter.get(
   '/me/today',
-  requirePermission('roster', 'view', self),
+  requirePermission('attendance', 'view', self),
   async (req, res) => res.json(await svc.myToday(req.user)),
 );
 
 attendanceRouter.post(
   '/clock-in',
-  requirePermission('roster', 'view', self),
+  requirePermission('attendance', 'create', self),
   validate({ body: noteBody }),
   async (req, res) => res.status(201).json({ record: await svc.clockIn(req.user, req.body) }),
 );
 
 attendanceRouter.post(
   '/clock-out',
-  requirePermission('roster', 'view', self),
+  requirePermission('attendance', 'create', self),
   validate({ body: noteBody }),
   async (req, res) => res.json({ record: await svc.clockOut(req.user, req.body) }),
+);
+
+/* ── שעות בדיעבד: המטמיע מדווח, והמדריך או המנהל מאשרים ── */
+
+attendanceRouter.post(
+  '/me/retro',
+  requirePermission('attendance', 'create', self),
+  validate({
+    body: z.object({
+      date: dateStr,
+      startTime: timeStr,
+      endTime: timeStr,
+      note: z.string().trim().max(500).nullish(),
+    }).refine((v) => v.startTime !== v.endTime, { message: 'שעת הסיום זהה לשעת ההתחלה', path: ['endTime'] }),
+  }),
+  async (req, res) => {
+    const result = await withIdempotency(req, 'attendance.retro', async () => ({
+      status: 201, body: { record: await svc.reportRetro(req.user, req.body) },
+    }));
+    res.status(result.status).json(result.body);
+  },
+);
+
+attendanceRouter.delete(
+  '/me/retro/:id',
+  requirePermission('attendance', 'create', self),
+  validate({ params: idParam }),
+  async (req, res) => res.json(await svc.cancelRetro(req.user, req.params.id)),
+);
+
+attendanceRouter.get(
+  '/pending',
+  requirePermission('attendance', 'approve'),
+  async (req, res) => res.json({ records: await svc.pending(req.user) }),
+);
+
+attendanceRouter.post(
+  '/decisions',
+  requirePermission('attendance', 'approve'),
+  validate({ body: decisionsBody }),
+  async (req, res) => {
+    const { ids, decision, comment } = req.body;
+    const result = await withIdempotency(req, 'attendance.decisions', async () => ({
+      status: 200,
+      body: await eachItem(ids, async (id) => {
+        const [row] = await query('select user_id from attendance_records where id = $1', [id]);
+        await assertAllowed(req.user, 'attendance', 'approve', row && { targetUserId: row.user_id });
+        return svc.decideRetro(req.user, id, { decision, comment });
+      }),
+    }));
+    res.status(result.status).json(result.body);
+  },
+);
+
+/** האנשים שאפשר לראות את הנוכחות שלהם — לבורר בדוחות */
+attendanceRouter.get(
+  '/people',
+  requirePermission('attendance', 'view'),
+  async (req, res) => res.json({ people: await svc.peopleInScope(req.user) }),
 );
 
 /* ── דוחות נוכחות: יומי, חודשי לאדם, וסיכום חודשי. כל אחד רואה את ה-Scope שלו ── */
@@ -69,14 +130,14 @@ const dailyQuery = z.object({ date: dateStr, siteId: uuid.optional() });
 
 attendanceRouter.get(
   '/report/daily',
-  requirePermission('roster', 'view'),
+  requirePermission('attendance', 'view'),
   validate({ query: dailyQuery }),
   async (req, res) => res.json(await svc.daily(req.user, req.validQuery)),
 );
 
 attendanceRouter.get(
   '/report/daily/export.csv',
-  requirePermission('roster', 'view'),
+  requirePermission('attendance', 'view'),
   validate({ query: dailyQuery }),
   async (req, res) => {
     const { rows } = await svc.daily(req.user, req.validQuery);
@@ -91,7 +152,7 @@ const monthlyScope = (req) => ({ targetUserId: req.query.userId ?? req.user.user
 
 attendanceRouter.get(
   '/report/monthly',
-  requirePermission('roster', 'view', monthlyScope),
+  requirePermission('attendance', 'view', monthlyScope),
   validate({ query: monthlyQuery }),
   async (req, res) => res.json(await svc.monthly(req.user, {
     ...req.validQuery, userId: req.validQuery.userId ?? req.user.userId,
@@ -100,7 +161,7 @@ attendanceRouter.get(
 
 attendanceRouter.get(
   '/report/monthly/export.csv',
-  requirePermission('roster', 'view', monthlyScope),
+  requirePermission('attendance', 'view', monthlyScope),
   validate({ query: monthlyQuery }),
   async (req, res) => {
     const report = await svc.monthly(req.user, { ...req.validQuery, userId: req.validQuery.userId ?? req.user.userId });
@@ -122,14 +183,14 @@ const summaryQuery = range.and(z.object({ siteId: uuid.optional() }));
 
 attendanceRouter.get(
   '/report/summary',
-  requirePermission('roster', 'view'),
+  requirePermission('attendance', 'view'),
   validate({ query: summaryQuery }),
   async (req, res) => res.json(await svc.summary(req.user, req.validQuery)),
 );
 
 attendanceRouter.get(
   '/report/summary/export.csv',
-  requirePermission('roster', 'view'),
+  requirePermission('attendance', 'view'),
   validate({ query: summaryQuery }),
   async (req, res) => {
     const { people } = await svc.summary(req.user, req.validQuery);
@@ -146,7 +207,7 @@ attendanceRouter.get(
 
 attendanceRouter.get(
   '/',
-  requirePermission('roster', 'view', (req) => ({ targetUserId: req.query.userId ?? req.user.userId })),
+  requirePermission('attendance', 'view', (req) => ({ targetUserId: req.query.userId ?? req.user.userId })),
   validate({ query: z.object({ userId: uuid.optional(), from: dateStr, to: dateStr }) }),
   async (req, res) => res.json({
     records: await svc.list({ ...req.validQuery, userId: req.validQuery.userId ?? req.user.userId }),
@@ -155,7 +216,7 @@ attendanceRouter.get(
 
 attendanceRouter.post(
   '/',
-  requirePermission('implementers', 'edit', (req) => ({ targetUserId: req.body?.userId })),
+  requirePermission('attendance', 'edit', (req) => ({ targetUserId: req.body?.userId })),
   validate({
     body: z.object({
       userId: uuid,
@@ -174,7 +235,7 @@ const recordScope = async (req) => {
 
 attendanceRouter.patch(
   '/:id',
-  requirePermission('implementers', 'edit', recordScope),
+  requirePermission('attendance', 'edit', recordScope),
   validate({
     params: idParam,
     body: z.object({
@@ -188,7 +249,7 @@ attendanceRouter.patch(
 
 attendanceRouter.delete(
   '/:id',
-  requirePermission('implementers', 'edit', recordScope),
+  requirePermission('attendance', 'edit', recordScope),
   validate({ params: idParam }),
   async (req, res) => res.json(await svc.remove(req.user, req.params.id)),
 );

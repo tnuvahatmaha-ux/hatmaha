@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { TABS } from '../permissions/tabs.js';
 
 export const uuid = z.string().uuid('מזהה אינו תקין');
 export const scopeType = z.enum([
@@ -22,11 +23,20 @@ export const grantBody = z
   .refine((v) => !['site', 'domain', 'sub_category'].includes(v.scopeType) || !!v.scopeId, {
     message: 'ה-Scope שנבחר מחייב בחירת ישות',
     path: ['scopeId'],
-  })
-  .refine((v) => v.effect === 'deny' || (v.reason ?? '').trim().length >= 5, {
-    message: 'הרחבת הרשאה מחייבת ציון סיבה (5 תווים לפחות)',
-    path: ['reason'],
   });
+
+/** רמה אישית לכל לשונית. level: null = חזרה לברירת המחדל של התפקיד */
+export const tabLevelsBody = z.object({
+  levels: z.array(z.object({
+    tab: z.enum(TABS.map((t) => t.id)),
+    level: z.enum(['none', 'view', 'edit', 'manage']).nullable(),
+    siteIds: z.array(uuid).max(50).default([]),
+    validTo: z.string().datetime().nullish(),
+  }).refine((v) => v.level === null || TABS.find((t) => t.id === v.tab)?.levels.includes(v.level), {
+    message: 'הרמה אינה קיימת בלשונית הזו', path: ['level'],
+  })).max(TABS.length),
+  reason: z.string().trim().max(500).nullish(),
+});
 
 export const previewBody = z.object({
   userId: uuid,

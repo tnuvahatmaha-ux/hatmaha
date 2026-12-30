@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { CalendarCheck, CheckCircle2, ClipboardCheck, Clock, NotebookPen, Scale } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AttendanceCard } from '../components/AttendanceCard.jsx';
 import { PushToggle } from '../components/PushToggle.jsx';
@@ -6,9 +7,11 @@ import { RequestManageDialog } from '../components/RequestManage.jsx';
 import { ActivityDetailDialog } from '../components/ActivityDetail.jsx';
 import { usePermissions } from '../context/PermissionsContext.jsx';
 import { useApi } from '../lib/useApi.js';
-import { ViewHead, Avatar } from '../components/layout/AppLayout.jsx';
+import { ScheduleRow } from '../components/ScheduleRow.jsx';
+import { ViewHead, Person } from '../components/layout/AppLayout.jsx';
 import { Panel, StateView, Tag, Notice, Empty, Modal } from '../components/ui/index.jsx';
-import { fmtTime, fmtDate, dayName, today, addDays, ROLE_NAMES, statusTone, STATUS_NAMES } from '../lib/format.js';
+import { Facts, requestHours } from '../components/Facts.jsx';
+import { fmtDate, dayName, today, addDays, ROLE_NAMES } from '../lib/format.js';
 
 /**
  * מסך הבית.
@@ -28,7 +31,8 @@ export default function Home() {
   const inbox = useApi('/api/updates/inbox');
   const pendingRequests = useApi(approver ? '/api/requests' : null, { status: 'submitted', limit: 100 });
   const pendingExceptions = useApi(approver ? '/api/exceptions' : null, { status: 'pending', limit: 100 });
-  const pendingAvailability = useApi(approver ? '/api/availability/pending' : null);
+  const pendingAvailability = useApi(can('availability', 'approve') ? '/api/availability/pending' : null);
+  const pendingHours = useApi(can('attendance', 'approve') ? '/api/attendance/pending' : null);
   const approvedConstraints = useApi(approver ? '/api/requests' : null, {
     status: 'approved', from, to: addDays(from, 13), limit: 200,
   });
@@ -36,13 +40,15 @@ export default function Home() {
   const returned = (myRequests.data?.requests ?? []).filter((r) => r.returned_at && r.user_id === profile?.id);
   const [showApproved, setShowApproved] = useState(false);
   const [openActivity, setOpenActivity] = useState(null);
-  const clocksIn = ['implementer', 'lead'].includes(role);
+  const clocksIn = ['implementer', 'lead'].includes(role) && can('attendance', 'create'); // מדריך ומנהל לא מחתימים שעון
 
   const awaitingAck = (inbox.data?.updates ?? []).filter((u) => u.requires_ack && !u.acknowledged_at);
-  const pendingCount =
-    (pendingRequests.data?.requests?.length ?? 0) +
-    (pendingExceptions.data?.exceptions?.length ?? 0) +
-    (pendingAvailability.data?.declarations?.length ?? 0);
+  const queues = [
+    { tab: 'requests', label: 'בקשות', icon: ClipboardCheck, on: approver, n: (pendingRequests.data?.requests ?? []).filter((r) => !r.has_pending_exception).length },
+    { tab: 'exceptions', label: 'חריגות', icon: Scale, on: approver, n: pendingExceptions.data?.exceptions?.length },
+    { tab: 'availability', label: 'זמינות', icon: CalendarCheck, on: can('availability', 'approve'), n: pendingAvailability.data?.declarations?.length },
+    { tab: 'hours', label: 'שעות בדיעבד', icon: Clock, on: can('attendance', 'approve'), n: pendingHours.data?.records?.length },
+  ].filter((q) => q.on);
 
   const items = schedule.data?.items ?? [];
   const todayItems = items.filter((i) => i.entry_date === from);
@@ -60,7 +66,7 @@ export default function Home() {
           <div>{missingAssignments.join(' · ')}</div>
           <div className="small mt-3">
             בלי השיוכים האלה לא נוכל לשבץ אותך ולא תוכל/י להגיש זמינות.
-            פנה/י למנהל ההטמעה.
+              כדאי לפנות למנהל ההטמעה.
           </div>
         </Notice>
       )}
@@ -75,7 +81,7 @@ export default function Home() {
       <PushToggle compact />
 
       {returned.length > 0 && (
-        <Notice tone="warn" icon="↩" title={`${returned.length} בקשות הוחזרו אליך לתיקון`}>
+        <Notice tone="warn" icon="⚠" title={`${returned.length} בקשות הוחזרו אליך לתיקון`}>
           <div className="row">
             <span className="small">{returned.slice(0, 2).map((r) => r.return_note).filter(Boolean).join(' · ')}</span>
             <Link to="/requests" className="btn btn-sm row-end">לתיקון</Link>
@@ -92,112 +98,70 @@ export default function Home() {
         </Notice>
       )}
 
-      <div className="row" style={{ alignItems: 'stretch', gap: 'var(--space-4)', flexWrap: 'wrap' }}>
-        <div style={{ flex: '2 1 380px', minWidth: 0 }}>
-          <Panel title="היום" subtitle={`${dayName(from)}, ${fmtDate(from)}`} flush>
-            <StateView
-              loading={schedule.loading}
-              error={schedule.error}
-              onRetry={schedule.reload}
-              empty={!schedule.loading && todayItems.length === 0}
-              emptyProps={{ icon: '☕', title: 'אין פעילויות או שיבוצים להיום' }}
-            >
-              <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-                {todayItems.map((item) => (
-                  <ScheduleRow key={`${item.kind}-${item.id}`} item={item} onOpen={setOpenActivity} />
-                ))}
+      {(schedule.data?.weekNotes ?? []).map((n) => (
+        <div key={`${n.site_id}-${n.week_start}`} className="note-strip"><NotebookPen size={17} aria-hidden="true" /><div>{n.note}</div></div>
+      ))}
+
+      <div className="home-grid">
+        <div>
+          <Panel title="היום" subtitle={`${dayName(from)} ${fmtDate(from)}`} flush>
+            <StateView loading={schedule.first} skeleton error={schedule.error} onRetry={schedule.reload}
+              empty={!schedule.loading && todayItems.length === 0} emptyProps={{ icon: '☕', title: 'אין פעילויות או שיבוצים להיום' }}>
+              <ul className="sched-list">
+                {todayItems.map((item) => <ScheduleRow key={`${item.kind}-${item.id}`} item={item} onOpen={setOpenActivity} />)}
               </ul>
             </StateView>
           </Panel>
 
-          <Panel
-            title="בקרוב"
-            actions={<Link to="/schedule" className="btn btn-sm">הלו״ז המלא</Link>}
-            flush
-          >
-            {upcoming.length === 0 ? (
-              <Empty icon="🗓️" title="אין פעילויות בשבוע הקרוב" />
-            ) : (
-              <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-                {upcoming.map((item) => (
-                  <ScheduleRow key={`${item.kind}-${item.id}`} item={item} showDate onOpen={setOpenActivity} />
-                ))}
+          <Panel title="בקרוב" actions={<Link to="/schedule" className="btn btn-sm">הלו״ז המלא</Link>} flush>
+            {upcoming.length === 0 ? <Empty icon="🗓️" title="אין פעילויות בשבוע הקרוב" /> : (
+              <ul className="sched-list">
+                {upcoming.map((item) => <ScheduleRow key={`${item.kind}-${item.id}`} item={item} showDate onOpen={setOpenActivity} />)}
               </ul>
             )}
           </Panel>
         </div>
 
-        <div style={{ flex: '1 1 260px', minWidth: 0 }}>
+        <aside>
           {clocksIn && <AttendanceCard />}
 
-          <Panel title="הפרופיל שלי">
-            <div className="row" style={{ marginBlockEnd: 'var(--space-3)' }}>
-              <Avatar name={profile?.full_name} size={44} />
-              <div>
-                <div className="bold">{profile?.full_name}</div>
-                <div className="small muted">{ROLE_NAMES[role]}</div>
-              </div>
-            </div>
-
-            <dl style={{ margin: 0, display: 'grid', gap: 6, fontSize: 13 }}>
-              {submitsAvailability && (
-                <>
-                  <Row label="אתר" value={sites.map((s) => s.name).join(', ') || '—'} />
-                  <Row label="תחום" value={domains.map((d) => d.name).join(', ') || '—'} />
-                </>
+          {queues.length > 0 && (
+            <Panel title="ממתין לאישורך" flush>
+              {queues.map(({ tab, label, icon: Icon, n }) => (
+                <Link key={tab} to={`/approvals?tab=${tab}`} className="stat-link"><Icon aria-hidden="true" /> {label} <strong>{n ?? '—'}</strong></Link>
+              ))}
+              {approver && (
+                <button type="button" className="stat-link" onClick={() => setShowApproved(true)}>
+                  <CheckCircle2 aria-hidden="true" /> אילוצים שאושרו לשבועיים הקרובים <strong>{approvedConstraints.data?.requests?.length ?? '—'}</strong>
+                </button>
               )}
-              {['implementer', 'lead'].includes(role) && (
-                <Row
-                  label="מדריך ראשי"
-                  value={mentors.find((m) => m.isPrimary)?.name ?? '—'}
-                />
-              )}
-              {profile?.training_status_name && (
-                <Row label="סטטוס הכשרה" value={profile.training_status_name} />
-              )}
-            </dl>
-
-            <Link to="/profile" className="btn btn-sm mt-3">עריכת הפרופיל</Link>
-          </Panel>
-
-          {approver && (
-            <Panel title="ממתין לאישורך">
-              <div className="kpi-value" style={{ marginBlockEnd: 6 }}>{pendingCount}</div>
-              <p className="small muted" style={{ marginBlockEnd: 'var(--space-3)' }}>
-                בקשות, חריגות והצהרות זמינות שמחכות להחלטה.
-              </p>
-              <Link to="/approvals" className="btn btn-sm">לבקשות ואישורים</Link>
-            </Panel>
-          )}
-
-          {approver && (
-            <Panel title="אילוצים שאושרו" subtitle="בשבועיים הקרובים">
-              <div className="kpi-value" style={{ marginBlockEnd: 6 }}>
-                {approvedConstraints.data?.requests?.length ?? '—'}
-              </div>
-              <p className="small muted" style={{ marginBlockEnd: 'var(--space-3)' }}>
-                פירוט, עריכה, ביטול או החזרה למטמיע לתיקון.
-              </p>
-              <button type="button" className="btn btn-sm" onClick={() => setShowApproved(true)}>לפירוט</button>
             </Panel>
           )}
 
           {submitsAvailability && can('availability', 'create') && (
             <Panel title="זמינות לשבוע הבא">
-              <p className="small muted" style={{ marginBlockEnd: 'var(--space-3)' }}>
-                סימון הזמינות שלך משפיע ישירות על השיבוץ.
-              </p>
-              <Link to="/requests" className="btn btn-primary btn-sm">מעבר להגשת זמינות</Link>
+              <Link to="/requests" className="btn btn-primary">הגשת זמינות</Link>
             </Panel>
           )}
-        </div>
+
+          {submitsAvailability && (
+            <Panel title="הפרופיל שלי" actions={<Link to="/profile" className="btn btn-sm">עריכה</Link>}>
+              <Facts rows={[
+                ['אתר', sites.map((s) => s.name).join(', ') || '—'],
+                ['תחום', domains.map((d) => d.name).join(', ') || '—'],
+                ['מדריך ראשי', mentors.find((m) => m.is_primary)?.full_name ?? '—'],
+                ['סטטוס הכשרה', profile?.training_status_name],
+              ]} />
+            </Panel>
+          )}
+        </aside>
       </div>
 
       {role === 'mentor' && (
         <>
           <Panel title="מטלות שדורשות טיפול" flush>
             <StateView
-              loading={tasks.loading}
+              loading={tasks.first}
               error={tasks.error}
               onRetry={tasks.reload}
               empty={!tasks.loading && (tasks.data?.tasks ?? []).length === 0}
@@ -240,7 +204,7 @@ export default function Home() {
             flush
           >
             <StateView
-              loading={team.loading}
+              loading={team.first}
               error={team.error}
               onRetry={team.reload}
               empty={!team.loading && (team.data?.team ?? []).length === 0}
@@ -259,7 +223,7 @@ export default function Home() {
                   <tbody>
                     {(team.data?.team ?? []).slice(0, 8).map((person) => (
                       <tr key={person.id}>
-                        <td data-label="שם" className="bold">{person.full_name}</td>
+                        <td data-label="שם"><Person name={person.full_name} size={28} /></td>
                         <td data-label="אתר">{person.sites.map((s) => s.name).join(', ') || '—'}</td>
                         <td data-label="תחום">{person.domains.map((d) => d.name).join(', ') || '—'}</td>
                         <td data-label="סטטוס הכשרה">
@@ -289,12 +253,12 @@ function ApprovedConstraintsDialog({ query, onClose }) {
   const rows = query.data?.requests ?? [];
   return (
     <>
-      <Modal title="אילוצים שאושרו — שבועיים קרובים" onClose={onClose} width={720}
+      <Modal title="אילוצים שאושרו לשבועיים הקרובים" onClose={onClose} width={720}
         footer={<>
           <Link to="/approvals" className="btn btn-sm">להיסטוריה המלאה</Link>
           <button type="button" className="btn btn-ghost" onClick={onClose}>סגירה</button>
         </>}>
-        <StateView loading={query.loading} error={query.error} onRetry={query.reload}
+        <StateView loading={query.first} error={query.error} onRetry={query.reload}
           empty={!query.loading && rows.length === 0} emptyProps={{ icon: '✓', title: 'אין אילוצים מאושרים בשבועיים הקרובים' }}>
           <div className="table-wrap">
             <table className="table table-cards">
@@ -305,7 +269,7 @@ function ApprovedConstraintsDialog({ query, onClose }) {
                     <td data-label="מטמיע" className="bold">{r.user_name}</td>
                     <td data-label="סוג">{r.type_name}</td>
                     <td data-label="תאריך" className="tnum">{dayName(r.constraint_date)} {fmtDate(r.constraint_date)}</td>
-                    <td data-label="שעות" className="tnum">{r.start_time.slice(0, 5)}–{r.end_time.slice(0, 5)}</td>
+                    <td data-label="שעות">{requestHours(r.start_time, r.end_time)}</td>
                     <td><button type="button" className="btn btn-sm" onClick={() => setSelected(r)}>ניהול</button></td>
                   </tr>
                 ))}
@@ -320,49 +284,3 @@ function ApprovedConstraintsDialog({ query, onClose }) {
     </>
   );
 }
-
-function ScheduleRow({ item, showDate, onOpen }) {
-  const clickable = item.kind === 'activity' && onOpen;
-  const tone = { shift: 'accent', activity: '', constraint: 'warn' }[item.kind];
-  const kindLabel = { shift: 'משמרת', activity: 'פעילות', constraint: 'אילוץ' }[item.kind];
-
-  return (
-    <li
-      onClick={clickable ? () => onOpen(item.id) : undefined}
-      onKeyDown={clickable ? (e) => { if (e.key === 'Enter') onOpen(item.id); } : undefined}
-      tabIndex={clickable ? 0 : undefined}
-      role={clickable ? 'button' : undefined}
-      style={{
-        cursor: clickable ? 'pointer' : undefined,
-        display: 'flex', gap: 'var(--space-3)', alignItems: 'center',
-        padding: 'var(--space-3) var(--space-4)',
-        borderBlockEnd: '1px solid var(--line-soft)',
-        background: item.overlap ? 'var(--danger-bg)' : undefined,
-      }}
-    >
-      <div className="tnum bold nowrap" style={{ minWidth: 56 }}>
-        {fmtTime(item.starts_at)}
-        <div className="tiny muted">{fmtTime(item.ends_at)}</div>
-      </div>
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div className="bold">{item.title}</div>
-        {item.note && <div className="small" style={{ color: 'var(--primary)' }}>הערה: {item.note}</div>}
-        <div className="small muted">
-          {showDate && `${dayName(item.entry_date)} ${fmtDate(item.entry_date)} · `}
-          {[item.site_name, item.location_name].filter(Boolean).join(' · ')}
-        </div>
-      </div>
-      <div className="row" style={{ gap: 4 }}>
-        {item.overlap && <Tag tone="danger">חפיפה</Tag>}
-        <Tag tone={tone}>{kindLabel}</Tag>
-      </div>
-    </li>
-  );
-}
-
-const Row = ({ label, value }) => (
-  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-    <dt className="muted">{label}</dt>
-    <dd style={{ margin: 0, fontWeight: 600, textAlign: 'end' }}>{value}</dd>
-  </div>
-);

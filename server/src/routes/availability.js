@@ -7,6 +7,8 @@ import { withIdempotency } from '../lib/idempotency.js';
 import { uuid, dateStr, timeStr, sundayDate, idParam } from '../schemas/common.schema.js';
 import * as svc from '../services/availability.service.js';
 import { query } from '../lib/db.js';
+import { decideFor } from '../permissions/scope.js';
+import { assertAllowed, decisionBody, decisionsBody, eachItem } from '../lib/bulk.js';
 import { rejectManagerSelfSubmission } from '../middleware/rejectManagerSelfSubmission.js';
 
 export const availabilityRouter = Router();
@@ -47,8 +49,7 @@ availabilityRouter.get(
 
     // צפייה בהצהרה של אדם אחר נבדקת שוב, עם ה-Scope הנכון
     if (target !== req.user.userId) {
-      const { decide } = await import('../permissions/engine.js');
-      const allowed = decide(req.user, 'availability', 'view', { targetUserId: target }).allowed;
+      const { allowed } = await decideFor(req.user, 'availability', 'view', { targetUserId: target });
       if (!allowed) {
         const { AppError } = await import('../lib/errors.js');
         throw new AppError('E_FORBIDDEN', 'אין לך הרשאה לצפות בזמינות של משתמש זה');
@@ -119,10 +120,7 @@ availabilityRouter.post(
   requirePermission('availability', 'approve', declarationScope),
   validate({
     params: idParam,
-    body: z.object({
-      decision: z.enum(['approve', 'reject']),
-      comment: z.string().trim().min(3, 'החלטה מחייבת נימוק של 3 תווים לפחות').max(1000),
-    }),
+    body: decisionBody,
   }),
   async (req, res) => {
     const result = await withIdempotency(req, 'availability.decision', async () => ({
@@ -133,9 +131,29 @@ availabilityRouter.post(
   },
 );
 
+/** אישור או דחייה של כמה הגשות יחד */
+availabilityRouter.post(
+  '/decisions',
+  requirePermission('availability', 'approve'),
+  validate({ body: decisionsBody }),
+  async (req, res) => {
+    const { ids, decision, comment } = req.body;
+    const result = await withIdempotency(req, 'availability.decisions', async () => ({
+      status: 200,
+      body: await eachItem(ids, async (id) => {
+        const [row] = await query('select user_id, site_id from availability_declarations where id = $1', [id]);
+        await assertAllowed(req.user, 'availability', 'approve', row && { targetUserId: row.user_id, siteId: row.site_id });
+        return svc.decide(req.user, id, { decision, comment, traceId: req.traceId });
+      }),
+    }));
+    res.status(result.status).json(result.body);
+  },
+);
+
 /** תור ההגשות שחורגות מהכללים */
 availabilityRouter.get(
   '/pending',
   requirePermission('availability', 'approve'),
-  async (req, res) => res.json({ declarations: await svc.pending(req.user) }),
+  validate({ query: z.object({ all: z.enum(['0', '1']).optional() }) }),
+  async (req, res) => res.json({ declarations: await svc.pending(req.user, { all: req.validQuery.all === '1' }) }),
 );

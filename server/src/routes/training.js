@@ -11,8 +11,7 @@ import * as svc from '../services/training.service.js';
 
 /**
  * תוכנית הכשרה (גאנט) והתקדמות שבועית.
- * צפייה — לפי Scope המשתמשים (מטמיע: עצמו, מדריך: המשויכים אליו).
- * עריכת שלבים — מי שרשאי לערוך מטמיעים. אישור התקדמות — implementers.approve (מנהל).
+ * הכול לפי ההרשאה ללשונית ההכשרה: צפייה, עריכת שלבים ואישור התקדמות.
  */
 export const trainingRouter = Router();
 trainingRouter.use(requireAuth);
@@ -21,19 +20,23 @@ const itemScope = async (req) => {
   const [row] = await query('select user_id from user_training_items where id = $1', [req.params.id]);
   return { targetUserId: row?.user_id };
 };
+const updateScope = async (req) => {
+  const [row] = await query('select user_id from training_progress_updates where id = $1', [req.params.id]);
+  return { targetUserId: row?.user_id };
+};
 const userParam = z.object({ userId: uuid });
 const filters = z.object({ siteId: uuid.optional(), domainId: uuid.optional(), userId: uuid.optional() });
 
 trainingRouter.get(
   '/plans',
-  requirePermission('users', 'view'),
+  requirePermission('training', 'view'),
   validate({ query: filters }),
   async (req, res) => res.json({ people: await svc.plans(req.user, req.validQuery) }),
 );
 
 trainingRouter.post(
   '/plans/:userId/items',
-  requirePermission('implementers', 'edit', (req) => ({ targetUserId: req.params.userId })),
+  requirePermission('training', 'edit', (req) => ({ targetUserId: req.params.userId })),
   validate({
     params: userParam,
     body: z.object({ title: z.string().trim().min(1).max(200), startOn: dateStr, dueOn: dateStr })
@@ -44,14 +47,14 @@ trainingRouter.post(
 
 trainingRouter.post(
   '/plans/:userId/apply-track',
-  requirePermission('implementers', 'edit', (req) => ({ targetUserId: req.params.userId })),
+  requirePermission('training', 'edit', (req) => ({ targetUserId: req.params.userId })),
   validate({ params: userParam, body: z.object({ trackId: uuid, startOn: dateStr }) }),
   async (req, res) => res.json(await svc.applyTrack(req.user, req.params.userId, req.body)),
 );
 
 trainingRouter.patch(
   '/items/:id',
-  requirePermission('implementers', 'edit', itemScope),
+  requirePermission('training', 'edit', itemScope),
   validate({
     params: idParam,
     body: z.object({
@@ -67,14 +70,14 @@ trainingRouter.patch(
 
 trainingRouter.delete(
   '/items/:id',
-  requirePermission('implementers', 'edit', itemScope),
+  requirePermission('training', 'edit', itemScope),
   validate({ params: idParam }),
   async (req, res) => res.json(await svc.removeItem(req.user, req.params.id)),
 );
 
 trainingRouter.get(
   '/items/:id/history',
-  requirePermission('users', 'view', itemScope),
+  requirePermission('training', 'view', itemScope),
   validate({ params: idParam }),
   async (req, res) => res.json({ history: await svc.history(req.params.id) }),
 );
@@ -82,7 +85,7 @@ trainingRouter.get(
 /** דיווח התקדמות שבועי — המטמיע על עצמו, המדריך על המשויכים אליו, או מנהל */
 trainingRouter.post(
   '/items/:id/progress',
-  requirePermission('users', 'view', itemScope),
+  requirePermission('training', 'create', itemScope),
   validate({
     params: idParam,
     body: z.object({
@@ -97,7 +100,7 @@ trainingRouter.post(
 /** סימון סטטוס לכמה שלבים יחד — ה-Scope של כל שלב נבדק ב-service */
 trainingRouter.post(
   '/progress/bulk',
-  requirePermission('implementers', 'view'),
+  requirePermission('training', 'edit'),
   validate({
     body: z.object({
       itemIds: z.array(uuid).min(1).max(500),
@@ -111,7 +114,7 @@ trainingRouter.post(
 /** גאנט כללי מקובץ: קריאה ותצוגה מקדימה, ואז שמירה ושיוך עובדים */
 trainingRouter.post(
   '/import/parse',
-  requirePermission('implementers', 'edit'),
+  requirePermission('training', 'edit'),
   validate({
     body: z.object({
       fileName: z.string().trim().min(1).max(255),
@@ -123,7 +126,7 @@ trainingRouter.post(
 
 trainingRouter.post(
   '/import/apply',
-  requirePermission('implementers', 'edit'),
+  requirePermission('training', 'edit'),
   validate({
     body: z.object({
       name: z.string().trim().min(1).max(200),
@@ -141,13 +144,13 @@ trainingRouter.post(
 
 trainingRouter.get(
   '/progress/pending',
-  requirePermission('users', 'view'),
+  requirePermission('training', 'view'),
   async (req, res) => res.json({ updates: await svc.pendingQueue(req.user) }),
 );
 
 trainingRouter.post(
   '/progress/:id/decision',
-  requirePermission('implementers', 'approve'),
+  requirePermission('training', 'approve', updateScope),
   validate({
     params: idParam,
     body: z.object({ decision: z.enum(['approve', 'reject']), comment: z.string().trim().max(1000).optional() }),
@@ -157,7 +160,7 @@ trainingRouter.post(
 
 trainingRouter.get(
   '/tracks',
-  requirePermission('implementers', 'view'),
+  requirePermission('training', 'view'),
   async (_req, res) => res.json({ tracks: await svc.tracks() }),
 );
 

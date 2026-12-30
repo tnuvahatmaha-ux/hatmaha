@@ -24,7 +24,8 @@ import { sendPush, urlFor } from './push.js';
  * @param {string} [args.dedupeKey]   מונע שליחה כפולה של אותו אירוע לאותו נמען
  */
 export async function notify(tx, args) {
-  const recipients = [...new Set((args.recipientIds ?? []).filter(Boolean))];
+  // מי שביצע את הפעולה יודע עליה — אין התראה למפרסם על הפרסום של עצמו
+  const recipients = [...new Set((args.recipientIds ?? []).filter((id) => id && id !== tx.actorId))];
   if (recipients.length === 0) return [];
 
   const [type] = await tx.query(

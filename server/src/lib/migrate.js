@@ -40,6 +40,7 @@ export const MARKERS = {
   26: `select exists (select 1 from information_schema.tables where table_name = 'training_progress_updates') as ok`,
   27: `select exists (select 1 from information_schema.columns
          where table_name = 'profiles' and column_name = 'password_reset_at') as ok`,
+  28: `select exists (select 1 from information_schema.tables where table_name = 'user_tab_permissions') as ok`,
 };
 
 export async function runPendingMigrations() {

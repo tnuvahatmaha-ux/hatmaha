@@ -44,7 +44,7 @@ export default function Notifications() {
 
       <Panel flush>
         <StateView
-          loading={list.loading}
+          loading={list.first}
           error={list.error}
           onRetry={list.reload}
           empty={!list.loading && notifications.length === 0}

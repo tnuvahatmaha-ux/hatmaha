@@ -66,8 +66,8 @@ export default function App() {
                 <Route path="profile" element={<Profile />} />
                 <Route path="notifications" element={<Notifications />} />
                 <Route path="messages" element={<Messages />} />
-                <Route path="training" element={<Training />} />
-                <Route path="attendance" element={<Attendance />} />
+                <Route path="training" element={<RequirePermission resource="training" action="view"><Training /></RequirePermission>} />
+                <Route path="attendance" element={<RequirePermission resource="attendance" action="view"><Attendance /></RequirePermission>} />
                 <Route
                   path="skills"
                   element={<RequirePermission resource="skills" action="view"><Skills /></RequirePermission>}
@@ -75,7 +75,7 @@ export default function App() {
 
                 <Route
                   path="dashboard"
-                  element={<RequirePermission resource="reports" action="view"><Dashboard /></RequirePermission>}
+                  element={<RequirePermission resource="dashboard" action="view"><Dashboard /></RequirePermission>}
                 />
                 <Route
                   path="team-schedule"

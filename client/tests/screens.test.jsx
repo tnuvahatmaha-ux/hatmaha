@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, cleanup, waitFor, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 
 /**
@@ -48,9 +48,10 @@ const RESPONSES = {
     capabilities: Object.fromEntries(
       ['users', 'implementers', 'mentors', 'sites', 'domains', 'activities', 'availability',
        'requests', 'rules', 'roster', 'teamSchedule', 'materials', 'updates', 'chat',
-       'reports', 'audit', 'permissions', 'settings'].map((r) => [r, ['manage']]),
+       'reports', 'audit', 'permissions', 'settings', 'attendance', 'training', 'dashboard', 'skills'].map((r) => [r, ['manage']]),
     ),
     matrix: {},
+    reach: { training: { view: 'all', manage: 'all' }, attendance: { view: 'all', manage: 'all' }, updates: { manage: 'all' } },
   },
   '/api/sites': { sites: [{ id: 's1', name: 'מרכז רפואי צפון', status_name: 'הכשרה', status_code: 'training', go_live_date: '2026-11-16', is_archived: false, location_count: 1, people_count: 3, row_version: 1, open_time: '07:00:00', close_time: '23:00:00', availability_max_cannot: 3, availability_max_prefer_not: 4 }] },
   '/api/users': { users: [] },
@@ -104,9 +105,12 @@ const RESPONSES = {
   '/api/rules': { rules: [] },
   '/api/rules/condition-types': { conditionTypes: [] },
   '/api/permissions/catalog': { resources: [] },
+  '/api/attendance/pending': { records: [] },
+  '/api/attendance/people': { people: [] },
   '/api/audit': { entries: [], entityTypes: [] },
 };
 
+let skillSheet = {};
 const matchResponse = (path) => {
   if (RESPONSES[path]) return RESPONSES[path];
   // נתיבי פרטים לפני התאמת הקידומת, אחרת /api/sites/s1 היה מקבל את רשימת האתרים
@@ -131,6 +135,13 @@ const matchResponse = (path) => {
       notes: [],
       progress: { filled: 1, total: 1 },
       canEdit: true,
+      ...skillSheet,
+    };
+  }
+  if (path.match(/^\/api\/permissions\/users\/[^/]+\/tabs$/)) {
+    return {
+      user: { id: 'u5', full_name: 'נועה פרץ', base_role: 'implementer' }, editable: true,
+      tabs: [{ id: 'roster', label: 'בונה סידור', bySite: true, levels: ['none', 'view', 'edit', 'manage'], roleLevel: 'none', level: null, siteIds: [], validTo: null, expired: false }],
     };
   }
   if (path.includes('/board')) {
@@ -159,14 +170,16 @@ const matchResponse = (path) => {
 };
 
 const calls = [];
+const posts = [];
+const puts = [];
 
 vi.mock('../src/lib/api.js', async () => {
   const actual = await vi.importActual('../src/lib/api.js');
   return {
     ...actual,
     get: async (path, query) => { calls.push(path); return matchResponse(path); },
-    post: async () => ({}),
-    put: async () => ({}),
+    post: async (path, body) => { posts.push([path, body]); return path.endsWith('/decisions') ? { results: [], done: 1, failed: 0 } : {}; },
+    put: async (path, body) => { puts.push([path, body]); return matchResponse(path); },
     patch: async () => ({}),
     del: async () => ({}),
     download: async () => {},
@@ -195,12 +208,14 @@ const SCREENS = [
   ['דוחות', () => import('../src/pages/Reports.jsx')],
   ['התראות', () => import('../src/pages/Notifications.jsx')],
   ['פרופיל', () => import('../src/pages/Profile.jsx')],
+  ['נוכחות', () => import('../src/pages/Attendance.jsx')],
+  ['הכשרה', () => import('../src/pages/Training.jsx')],
   ['הגדרות', () => import('../src/pages/settings/index.jsx')],
 ];
 
-const renderScreen = (Component) =>
+const renderScreen = (Component, url = '/') =>
   render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[url]}>
       <AuthProvider>
         <ToastProvider>
           <PermissionsProvider>
@@ -275,14 +290,18 @@ describe('משמרות לפי מיקום ואישור בלחיצה', () => {
     await screen.findAllByText('בוקר מיון');
     // שני ימים × משמרת אחת במיון; שני ימים × שתי משמרות במחלקה
     expect(screen.getAllByText('בוקר מיון')).toHaveLength(2);
-    expect(screen.getAllByText('לילה')).toHaveLength(2);
-    expect(screen.getByText(/למיקום הזה לא הוגדרו משמרות/)).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: /שיבוץ למחלקה פנימית, .*לילה/ })).toHaveLength(2);
 
-    // איתי סימן "לא יכול" ל-23–07: הסימון מופיע רק ליד משמרת הלילה
-    const nightAdd = screen.getAllByLabelText(/הוספת מטמיע למחלקה פנימית, .*, לילה/)[0];
-    expect(nightAdd.textContent).toContain('איתי מזרחי — לא יכול');
-    const morningAdd = screen.getAllByLabelText(/הוספת מטמיע לחדר מיון, .*, בוקר מיון/)[0];
-    expect(morningAdd.textContent).toContain('איתי מזרחי — ✓ זמין');
+    // איתי סימן "לא יכול" ל-23–07: זה מופיע בחלונית של הלילה, ולא בזו של הבוקר
+    const noteOf = async (name) => {
+      fireEvent.click(screen.getAllByRole('button', { name })[0]);
+      const drawer = await screen.findByRole('dialog');
+      const text = drawer.textContent;
+      fireEvent.click(within(drawer).getAllByRole('button', { name: /סגירה/ })[0]);
+      return text;
+    };
+    expect(await noteOf(/שיבוץ למחלקה פנימית, .*לילה/)).toMatch(/איתי מזרחי.*לא יכול/);
+    expect(await noteOf(/שיבוץ לחדר מיון, .*בוקר מיון/)).not.toContain('לא יכול');
   });
 
   it('אתרים: המשמרות מוצגות תחת המיקום שלהן', async () => {
@@ -302,16 +321,55 @@ describe('משמרות לפי מיקום ואישור בלחיצה', () => {
     expect(screen.getByText('בוקר מיון / הדרכה')).toBeTruthy();
   });
 
-  it('אישורים: בקשה רגילה בלחיצה אחת, ובקשה עם חריגה פתוחה נעולה', async () => {
+  it('אישורים: כמה בקשות יחד, ובקשה עם חריגה פתוחה לא מופיעה בתור', async () => {
     const { default: Approvals } = await import('../src/pages/Approvals.jsx');
     renderScreen(Approvals);
-    fireEvent.click(await screen.findByRole('button', { name: /בקשות \(2\)/ }));
+    expect(await screen.findByRole('button', { name: 'אישור: נועה פרץ' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'אישור: עומר דהן' })).toBeNull();
 
-    expect(await screen.findByRole('button', { name: 'אישור הבקשה של נועה פרץ' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'דחיית הבקשה של נועה פרץ' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'אישור הבקשה של עומר דהן' })).toBeNull();
-    expect(screen.getByText('ממתינה להחלטה בחריגה')).toBeTruthy();
-    expect(screen.queryByText('נימוק ההחלטה')).toBeNull();
+    posts.length = 0;
+    fireEvent.click(screen.getByRole('checkbox', { name: 'סימון הכול' }));
+    expect(screen.getByText('פריט אחד מסומן')).toBeTruthy();
+    fireEvent.click(screen.getAllByRole('button', { name: 'אישור' })[0]);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual(['/api/requests/decisions', { ids: ['r1'], decision: 'approve' }]);
+  });
+
+  it('אישורים: דחייה מבקשת נימוק לפני שליחה', async () => {
+    const { default: Approvals } = await import('../src/pages/Approvals.jsx');
+    renderScreen(Approvals);
+    posts.length = 0;
+    fireEvent.click(await screen.findByRole('button', { name: 'דחייה: נועה פרץ' }));
+    const dialog = await screen.findByRole('dialog');
+    const send = within(dialog).getByRole('button', { name: 'דחייה' });
+    expect(send.disabled).toBe(true);
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'אין מחליף' } });
+    fireEvent.click(send);
+    await waitFor(() => expect(posts[0]?.[1]).toEqual({ ids: ['r1'], decision: 'reject', comment: 'אין מחליף' }));
+  });
+
+  it('זמינות: ימי הכשרה נעולים', async () => {
+    const window = RESPONSES['/api/availability/window'];
+    RESPONSES['/api/availability/window'] = { ...window, lockedDays: ['2026-11-15'] };
+    try {
+      const { default: Requests } = await import('../src/pages/Requests.jsx');
+      renderScreen(Requests);
+      expect(await screen.findByText('השבוע הזה כולו ימי הכשרה')).toBeTruthy();
+      expect(screen.getAllByRole('button', { name: /יום הכשרה, נעול/ }).every((b) => b.disabled)).toBe(true);
+    } finally {
+      RESPONSES['/api/availability/window'] = window;
+    }
+  });
+
+  it('הרשאות: שמירת רמה ללשונית בלי סיבה', async () => {
+    const { default: PermissionsTab } = await import('../src/pages/settings/PermissionsTab.jsx');
+    renderScreen(PermissionsTab, '/settings?tab=permissions&user=u5');
+    puts.length = 0;
+    const group = await screen.findByRole('group', { name: 'רמה: בונה סידור' });
+    fireEvent.click(within(group).getByRole('button', { name: 'עריכה' }));
+    fireEvent.click(screen.getByRole('button', { name: 'שמירה' }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0][1]).toEqual({ levels: [{ tab: 'roster', level: 'edit', siteIds: [], validTo: null }], reason: null });
   });
 
   it('הגדרות: כללי אישור אילוצים גנריים', async () => {
@@ -336,6 +394,20 @@ describe('הודעות לצוות', () => {
 
 describe('סקילומטר וקבוצות', () => {
   afterEach(cleanup);
+
+  it('סקילומטר בטיוטה: מוסבר למה אי אפשר למלא, ומנהל פותח מאותו מסך', async () => {
+    skillSheet = { round: { id: 'sr1', name: 'סבב 1', status: 'draft' }, canEdit: false, lockReason: 'draft', counts: {} };
+    try {
+      const { default: Skills } = await import('../src/pages/Skills.jsx');
+      renderScreen(Skills);
+      expect(await screen.findByText('הסבב עדיין בטיוטה')).toBeTruthy();
+      posts.length = 0;
+      fireEvent.click(screen.getByRole('button', { name: 'פתיחת הסבב למילוי' }));
+      await waitFor(() => expect(posts[0]?.[1]).toMatchObject({ id: 'sr1', status: 'open', topicIds: ['t1'] }));
+    } finally {
+      skillSheet = {};
+    }
+  });
 
   it('טבלת הסקילומטר מציגה את הציון שנבחר', async () => {
     const { default: Skills } = await import('../src/pages/Skills.jsx');

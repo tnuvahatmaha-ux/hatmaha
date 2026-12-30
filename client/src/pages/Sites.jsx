@@ -1,3 +1,4 @@
+import { Plus, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useApi, useAction } from '../lib/useApi.js';
 import { get, post, patch, put, del } from '../lib/api.js';
@@ -26,7 +27,7 @@ export default function Sites() {
     <>
       <ViewHead
         title="אתרים"
-        subtitle="הגדרת אתרי ההטמעה — מיקומים, משמרות לכל מיקום ותקופות"
+        subtitle="הגדרת אתרי ההטמעה, מיקומים, משמרות לכל מיקום ותקופות"
         actions={
           <>
             <label className="check">
@@ -38,14 +39,14 @@ export default function Sites() {
               הצגת אתרים בארכיון
             </label>
             <button type="button" className="btn btn-primary btn-sm" onClick={() => setEditing({})}>
-              + אתר חדש
+              <Plus /> אתר חדש
             </button>
           </>
         }
       />
 
       <StateView
-        loading={sites.loading}
+        loading={sites.first}
         error={sites.error}
         onRetry={sites.reload}
         empty={!sites.loading && (sites.data?.sites ?? []).length === 0}
@@ -174,7 +175,7 @@ function SiteDetail({ siteId }) {
   const data = detail.data;
 
   return (
-    <StateView loading={detail.loading} error={detail.error} onRetry={detail.reload}>
+    <StateView loading={detail.first} error={detail.error} onRetry={detail.reload}>
       {data && (
         <>
           <div className="grid grid-2" style={{ marginBlockEnd: 'var(--space-4)' }}>
@@ -210,7 +211,7 @@ function SiteDetail({ siteId }) {
                   העתקת שעות מתחום…
                 </button>
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => setLocationForm({})}>
-                  + מיקום
+                  <Plus /> מיקום
                 </button>
               </>
             }
@@ -253,7 +254,7 @@ function SiteDetail({ siteId }) {
                   {data.locations.map((l) => (
                     <button key={l.id} type="button" className="btn btn-sm"
                       onClick={() => setLocationForm({ ...l, rotation_cycle: ['morning', 'afternoon', 'night'] })}>
-                      🔄 הגדרת {l.name} כסבב שבועי
+                      הגדרת {l.name} כסבב שבועי
                     </button>
                   ))}
                 </div>
@@ -350,7 +351,7 @@ function RotationsPanel({ siteId, locations }) {
             onClick={() => setRows([...(rows ?? []), {
               userId: '', locationId: locations[0].id, anchorWeek: sunday, anchorCategory: locations[0].rotation_cycle[0],
             }])}>
-            + מטמיע לסבב
+            <Plus /> מטמיע לסבב
           </button>
           <button type="button" className="btn btn-sm btn-primary" onClick={() => save.run()} disabled={!dirty || save.busy}>
             {save.busy ? 'שומר…' : 'שמירה'}
@@ -395,7 +396,7 @@ function RotationsPanel({ siteId, locations }) {
                   <td data-label="שבוע הבא"><RotationWeek info={r.nextWeek} /></td>
                   <td>
                     <button type="button" className="btn btn-sm btn-ghost" aria-label="הסרה מהסבב"
-                      onClick={() => setRows(rows.filter((_, j) => j !== i))}>✕</button>
+                      onClick={() => setRows(rows.filter((_, j) => j !== i))}><X /></button>
                   </td>
                 </tr>
               ))}
@@ -466,7 +467,7 @@ function LocationShifts({ siteId, location, onEdit, onChanged }) {
         <>
           <button type="button" className="btn btn-sm btn-primary"
             onClick={() => setShiftForm({ period: phase === 'all' ? null : phase })}>
-            + משמרת
+            <Plus /> משמרת
           </button>
           {location.location_type_id && (
             <button type="button" className="btn btn-sm" onClick={() => setTemplateOpen(true)}>
@@ -634,6 +635,7 @@ function SiteForm({ site, onClose, onSaved }) {
     maxPreferNot: site?.availability_max_prefer_not ?? 4,
     deadlineWeekday: site?.availability_deadline_weekday ?? 4,
     deadlineHour: site?.availability_deadline_hour ?? 12,
+    availabilityGoliveOnly: site?.availability_golive_only ?? true,
   });
 
   const save = useAction(
@@ -717,7 +719,11 @@ function SiteForm({ site, onClose, onSaved }) {
 
       <div className="divider" />
 
-      <h3 style={{ marginBlockEnd: 'var(--space-2)' }}>מכסות זמינות שבועיות</h3>
+      <h3 style={{ marginBlockEnd: 'var(--space-2)' }}>הגשת זמינות</h3>
+      <label className="check" style={{ marginBlockEnd: 'var(--space-3)' }}>
+        <input type="checkbox" checked={form.availabilityGoliveOnly} onChange={(e) => setForm({ ...form, availabilityGoliveOnly: e.target.checked })} />
+        <span>רק לימי העלייה לאוויר. ימי הכשרה נעולים בטבלת הזמינות</span>
+      </label>
       <p className="small muted" style={{ marginBlockEnd: 'var(--space-3)' }}>
         חריגה מהמכסה, או סימון ״לא יכול״ על משמרת חובה, מעבירים את ההגשה לאישור מיוחד.
       </p>
@@ -1174,7 +1180,7 @@ function CopyDomainShifts({ siteId, locations, onClose, onDone }) {
         </>
       }
     >
-      <StateView loading={domains.loading} error={domains.error} onRetry={domains.reload}>
+      <StateView loading={domains.first} error={domains.error} onRetry={domains.reload}>
         <div className="grid grid-2">
           <Field label="מתחום" required>
             {(props) => (

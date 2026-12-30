@@ -6,7 +6,10 @@ import { validate } from '../middleware/validate.js';
 import { query } from '../lib/db.js';
 import { uuid, dateStr } from '../schemas/common.schema.js';
 import { sendCsv } from '../lib/csv.js';
+import { addShiftMatrix, addTable, datesBetween, newWorkbook, sendXlsx } from '../lib/xlsx.js';
+import { weekNotes } from '../services/roster.service.js';
 import { recordExport } from '../audit/service.js';
+import { decideFor, isWide, siteReach } from '../permissions/scope.js';
 
 export const scheduleRouter = Router();
 scheduleRouter.use(requireAuth);
@@ -24,8 +27,7 @@ scheduleRouter.get(
     const target = req.validQuery.userId ?? req.user.userId;
 
     if (target !== req.user.userId) {
-      const { decide } = await import('../permissions/engine.js');
-      if (!decide(req.user, 'roster', 'view', { targetUserId: target }).allowed) {
+      if (!(await decideFor(req.user, 'roster', 'view', { targetUserId: target })).allowed) {
         const { AppError } = await import('../lib/errors.js');
         throw new AppError('E_FORBIDDEN', 'אין לך הרשאה לצפות בלו״ז של משתמש זה');
       }
@@ -37,7 +39,7 @@ scheduleRouter.get(
              ra.starts_at, ra.ends_at,
              coalesce(st.name, 'משמרת') as title,
              s.name as site_name, l.name as location_name, 'published' as status,
-             ra.note, false as as_instructor
+             ra.note, false as as_instructor, null as day_role
         from roster_assignments ra
         join roster_versions v on v.id = ra.version_id
         join sites s on s.id = ra.site_id
@@ -52,7 +54,8 @@ scheduleRouter.get(
       -- פעילויות שהמשתמש משתתף בהן, ופעילויות שהוא המדריך שמעביר אותן
       select 'activity', a.id, a.activity_date, a.starts_at, a.ends_at,
              coalesce(nullif(btrim(a.title), ''), at.name_he),
-             s.name, l.name, a.status, null, coalesce(a.owner_user_id = $1, false)
+             s.name, coalesce(nullif(btrim(a.location_text), ''), l.name), a.status, null,
+             coalesce(a.owner_user_id = $1, false), a.day_role
         from activities a
         left join activity_participants ap on ap.activity_id = a.id and ap.user_id = $1
         join activity_types at on at.id = a.activity_type_id
@@ -66,7 +69,7 @@ scheduleRouter.get(
       union all
 
       select 'constraint', cr.id, cr.constraint_date, cr.starts_at, cr.ends_at,
-             ct.name_he, null, null, cr.status::text, null, false
+             ct.name_he, null, null, cr.status::text, null, false, null
         from constraint_requests cr
         join constraint_types ct on ct.id = cr.constraint_type_id
        where cr.user_id = $1 and cr.deleted_at is null
@@ -91,7 +94,10 @@ scheduleRouter.get(
       }
     }
 
-    res.json({ items });
+    const [me] = target === req.user.userId
+      ? [{ ids: req.user.scopes.siteIds }]
+      : await query('select app.user_site_ids($1) as ids', [target]);
+    res.json({ items, weekNotes: await weekNotes(me?.ids ?? [], from, to) });
   },
 );
 
@@ -108,7 +114,8 @@ scheduleRouter.get(
     const [activity] = await query(
       `select a.id, a.site_id, a.title, a.description, a.notes, a.activity_date, a.starts_at, a.ends_at,
               a.status, a.visibility::text as visibility, a.owner_user_id,
-              at.name_he as type_name, s.name as site_name, l.name as location_name,
+              a.day_role, at.name_he as type_name, s.name as site_name,
+              coalesce(nullif(btrim(a.location_text), ''), l.name) as location_name,
               d.name as domain_name, sc.name as sub_category_name,
               owner.full_name as owner_name, owner.phone as owner_phone,
               exists (select 1 from activity_participants ap
@@ -127,9 +134,8 @@ scheduleRouter.get(
 
     const mine = activity.is_participant || activity.owner_user_id === req.user.userId;
     if (!mine) {
-      const { decide } = await import('../permissions/engine.js');
-      if (!decide(req.user, 'activities', 'view', { siteId: activity.site_id }).allowed
-          || (activity.visibility === 'managers_only' && req.user.baseRole !== 'manager')) {
+      if (!(await decideFor(req.user, 'activities', 'view', { siteId: activity.site_id })).allowed
+          || (activity.visibility === 'managers_only' && !isWide(req.user, 'activities', 'edit'))) {
         throw new AppError('E_NOT_FOUND', 'הפעילות המבוקשת לא נמצאה');
       }
     }
@@ -203,7 +209,8 @@ async function loadTeam(req, q) {
   // מדריכים ומנהלים אינם חלק מהצוות שמשובץ — הם מלווים, ומוצגים בנפרד (leads)
   const rows = await query(
     `select v.entry_date::text as entry_date, v.user_id, v.person_name, v.activity_name, v.location_name,
-            v.site_id, v.domain_name, v.starts_at, v.ends_at, v.status_he, v.kind
+            v.site_id, v.domain_name, v.starts_at, v.ends_at, v.status_he, v.kind,
+            v.shift_category
        from v_team_schedule v
        join profiles p on p.id = v.user_id
       where v.site_id = $1 and v.entry_date between $2::date and $3::date
@@ -253,10 +260,13 @@ async function loadTeam(req, q) {
       : {}),
     ...(allowed.has('domain') ? { domain: r.domain_name } : {}),
     kind: r.kind,
+    // בוקר / ערב / לילה — לתצוגת ימים × משמרות
+    category: r.shift_category,
   }));
 
   const leads = leadRows.map((r) => ({ date: r.date, personId: r.person_id, name: r.name, domain: r.domain }));
-  return { from, to, fields: [...allowed], entries, leads };
+  const notes = await weekNotes([siteId], from, to);
+  return { from, to, fields: [...allowed], entries, leads, weekNotes: notes };
 }
 
 /**
@@ -335,18 +345,56 @@ scheduleRouter.get(
   },
 );
 
+/** אקסל: תחומים × ימים ומשמרות, אנשים × ימים ומשמרות, ורשימה. אותם שדות כמו במסך. */
+scheduleRouter.get(
+  '/team/export.xlsx',
+  requirePermission('teamSchedule', 'view', (req) => ({ siteId: req.query.siteId })),
+  validate({ query: teamQuery }),
+  async (req, res) => {
+    const { from, to, entries, leads, weekNotes: notes } = await loadTeam(req, req.validQuery);
+    const [site] = await query('select name from sites where id = $1', [req.validQuery.siteId]);
+    const days = datesBetween(from, to);
+    const heDate = (d) => d.split('-').reverse().join('.');
+    const title = `לו״ז צוות · ${site?.name ?? ''} · ${heDate(from)}${to !== from ? ` – ${heDate(to)}` : ''}`;
+    const note = notes.map((n) => n.note).join('\n') || null;
+    const text = (e, withName) =>
+      [withName && e.name, cellText(e)].filter(Boolean).join(' · ') || e.status || '';
+    const leadRow = leads.length
+      ? [{ label: 'מלווים', entries: leads.map((l) => ({ date: l.date, text: `${l.domain}: ${l.name}` })) }]
+      : [];
+
+    const wb = newWorkbook();
+    addShiftMatrix(wb, {
+      name: 'לפי תחום', title, note, days, extraRows: leadRow,
+      entries: entries.map((e) => ({ ...e, text: text(e, true) })),
+    });
+    if (entries.some((e) => e.name)) {
+      addShiftMatrix(wb, {
+        name: 'לפי אדם', title, note, days, key: 'name', keyLabel: 'שם',
+        entries: entries.map((e) => ({ ...e, text: text(e, false) })),
+      });
+    }
+    addTable(wb, 'רשימה', entries.map((e) => ({
+      תאריך: heDate(e.date), שם: e.name ?? '', פעילות: e.activity ?? '', מיקום: e.location ?? '',
+      שעות: e.time ?? '', תחום: e.domain ?? '',
+    })));
+    await recordExport(req, { entityType: 'team_schedule', filters: req.validQuery, rowCount: entries.length });
+    await sendXlsx(res, `לוז-צוות-${from}.xlsx`, wb);
+  },
+);
+
 /** האתרים שאפשר לראות בהם לו״ז צוות — כולל אתרים שבאחריות המדריך */
 scheduleRouter.get(
   '/team/sites',
   requirePermission('teamSchedule', 'view'),
   async (req, res) => {
-    const isManager = req.user.baseRole === 'manager';
+    const reach = siteReach(req.user, 'teamSchedule');
     const sites = await query(
       `select s.id, s.name from sites s
         where s.deleted_at is null and not s.is_archived
           and ($1 or s.id = any($2::uuid[]))
         order by s.name`,
-      [isManager, req.user.scopes.siteIds],
+      [reach === null, reach ?? []],
     );
     res.json({ sites });
   },

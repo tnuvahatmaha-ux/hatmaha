@@ -34,6 +34,8 @@ export const siteUpdateBody = z
     maxPreferNot: z.coerce.number().int().min(0).max(50).optional(),
     deadlineWeekday: z.coerce.number().int().min(0).max(6).nullish(),
     deadlineHour: z.coerce.number().int().min(0).max(23).nullish(),
+    // ימי הכשרה נעולים בלוח הזמינות
+    availabilityGoliveOnly: z.boolean().optional(),
     isArchived: z.boolean().optional(),
   })
   .refine(hoursOrder, { message: 'שעת הסגירה חייבת להיות אחרי שעת הפתיחה', path: ['closeTime'] });

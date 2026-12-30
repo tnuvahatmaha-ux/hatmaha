@@ -3,6 +3,7 @@ import { loadPrincipal, invalidatePrincipal } from '../permissions/repository.js
 import { effectiveMatrix } from '../permissions/engine.js';
 import { notify } from '../notifications/service.js';
 import { AppError } from '../lib/errors.js';
+import { TABS, roleLevel, tabOf } from '../permissions/tabs.js';
 
 /** קטלוג ההרשאות, מקובץ לפי משאב — מזין את מסך ההרשאות */
 export async function catalog() {
@@ -224,6 +225,114 @@ export async function revoke(actor, grantId, reason) {
     invalidatePrincipal(existing.user_id);
     return { grant: row, alreadyRevoked: false };
   });
+}
+
+/* ───────────────────────── רמה לכל לשונית ───────────────────────── */
+
+/** מצב הלשוניות של אדם: מה התפקיד נותן, ומה נקבע לו אישית */
+export async function tabsFor(userId) {
+  const [user] = await query(
+    `select id, full_name, base_role::text as base_role from profiles where id = $1 and deleted_at is null`,
+    [userId],
+  );
+  if (!user) throw new AppError('E_NOT_FOUND', 'המשתמש המבוקש לא נמצא');
+  const [defaults, rows] = await Promise.all([
+    roleDefaults(user.base_role),
+    query(
+      `select tab, level, site_ids, valid_to, reason, updated_at,
+              (valid_to is not null and valid_to <= now()) as expired
+         from user_tab_permissions where user_id = $1 and deleted_at is null`,
+      [userId],
+    ),
+  ]);
+  const entries = defaults.map((d) => ({ ...d, source: 'role' }));
+  const byTab = new Map(rows.map((r) => [r.tab, r]));
+  return {
+    user,
+    // למנהל ההטמעה יש גישה מלאה מתוקף התפקיד, ואין מה לכוונן
+    editable: user.base_role !== 'manager',
+    tabs: TABS.map((tab) => {
+      const row = byTab.get(tab.id);
+      return {
+        id: tab.id,
+        label: tab.label,
+        bySite: tab.bySite,
+        levels: tab.levels,
+        roleLevel: roleLevel(tab, entries),
+        level: row?.level ?? null,
+        siteIds: row?.site_ids ?? [],
+        validTo: row?.valid_to ?? null,
+        expired: row?.expired ?? false,
+      };
+    }),
+  };
+}
+
+const LEVEL_NAMES = { none: 'ללא גישה', view: 'צפייה', edit: 'עריכה', manage: 'ניהול' };
+
+/** שמירת הרמות. level ריק מחזיר את הלשונית לברירת המחדל של התפקיד. */
+export async function setTabs(actor, userId, { levels, reason, traceId }) {
+  if (userId === actor.userId) throw new AppError('E_FORBIDDEN', 'אי אפשר לשנות את ההרשאות של עצמך');
+
+  await withTransaction({ actorId: actor.userId, traceId }, async (tx) => {
+    const user = await tx.required(
+      'select id, base_role::text as base_role from profiles where id = $1 and deleted_at is null',
+      [userId], 'המשתמש המבוקש לא נמצא',
+    );
+    if (user.base_role === 'manager') {
+      throw new AppError('E_VALIDATION', 'למנהל הטמעה יש גישה מלאה. כדי לצמצם אותה יש לשנות את התפקיד');
+    }
+
+    const changed = [];
+    for (const item of levels) {
+      const tab = tabOf(item.tab);
+      const sites = tab.bySite ? [...new Set(item.siteIds)].sort() : [];
+      const validTo = item.validTo ?? null;
+      const [current] = await tx.query(
+        'select * from user_tab_permissions where user_id = $1 and tab = $2 and deleted_at is null for update',
+        [userId, item.tab],
+      );
+      if (item.level === null) {
+        if (!current) continue;
+        await tx.query(
+          'update user_tab_permissions set deleted_at = now(), deleted_by = $2 where id = $1',
+          [current.id, actor.userId],
+        );
+        changed.push(`${tab.label}: לפי התפקיד`);
+        continue;
+      }
+      const same = current && current.level === item.level
+        && [...current.site_ids].sort().join() === sites.join()
+        && (current.valid_to ? new Date(current.valid_to).getTime() : null) === (validTo ? Date.parse(validTo) : null);
+      if (same) continue;
+      if (current) {
+        await tx.query(
+          `update user_tab_permissions set level = $2, site_ids = $3, valid_to = $4, reason = $5 where id = $1`,
+          [current.id, item.level, sites, validTo, reason ?? null],
+        );
+      } else {
+        await tx.query(
+          `insert into user_tab_permissions (user_id, tab, level, site_ids, valid_to, reason)
+           values ($1, $2, $3, $4, $5, $6)`,
+          [userId, item.tab, item.level, sites, validTo, reason ?? null],
+        );
+      }
+      changed.push(`${tab.label}: ${LEVEL_NAMES[item.level]}`);
+    }
+
+    if (changed.length) {
+      await notify(tx, {
+        typeCode: 'permission_changed',
+        recipientIds: [userId],
+        title: 'ההרשאות שלך עודכנו',
+        body: changed.join(' · '),
+        entityType: 'profiles',
+        entityId: userId,
+      });
+    }
+    tx.afterCommit(() => invalidatePrincipal(userId));
+  });
+  return tabsFor(userId);
 }
 
 /** ההרשאות האפקטיביות של משתמש אחר — למסך ההרשאות ולתמיכה */

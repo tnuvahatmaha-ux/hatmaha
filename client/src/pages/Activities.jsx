@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Ban, Download, Hourglass, Plus, X } from 'lucide-react';
 import { useApi, useAction } from '../lib/useApi.js';
 import { post, patch, del, download, newIdempotencyKey } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
@@ -35,6 +36,10 @@ function seriesDates(from, until, weekdays) {
   return dates;
 }
 
+const DAY_ROLES = [{ value: 'primary', label: 'מרכזית' }, { value: 'complementary', label: 'משלימה' }];
+/** ערך בבורר המיקום שפותח שדה מלל חופשי */
+const OTHER = 'other';
+
 const VISIBILITY_LABELS = {
   participants: 'גלוי למשתתפים',
   managers_only: 'גלוי למנהלים בלבד',
@@ -70,7 +75,6 @@ export default function Activities() {
     <>
       <ViewHead
         title="פעילויות והדרכות"
-        subtitle="תצפיות, הדרכות ותרגולים — מי מעביר, מי נוכח, ומתי"
         actions={
           <>
             <Segmented
@@ -82,17 +86,17 @@ export default function Activities() {
             {view === 'list' && can('activities', 'export') && (
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn"
                 onClick={() =>
                   download('/api/activities/export/csv', filters, 'דוח-פעילויות.csv').catch(toast.error)
                 }
               >
-                ייצוא CSV
+                <Download /> ייצוא CSV
               </button>
             )}
             {can('activities', 'create') && (
-              <button type="button" className="btn btn-primary btn-sm" onClick={() => setEditing({})}>
-                + פעילות חדשה
+              <button type="button" className="btn btn-primary" onClick={() => setEditing({})}>
+                <Plus /> פעילות חדשה
               </button>
             )}
           </>
@@ -103,8 +107,7 @@ export default function Activities() {
 
       {view === 'list' && (
       <>
-      <Panel title="סינון" flush>
-        <div className="panel-body row">
+      <div className="toolbar">
           <label className="small">
             מתאריך{' '}
             <input type="date" value={filters.from} onChange={(e) => setFilters({ ...filters, from: e.target.value })} style={{ width: 'auto' }} />
@@ -127,18 +130,17 @@ export default function Activities() {
             <option value="completed">הושלם</option>
             <option value="cancelled">בוטל</option>
           </select>
-        </div>
-      </Panel>
+      </div>
 
       <StateView
-        loading={activities.loading}
+        loading={activities.first} skeleton
         error={activities.error}
         onRetry={activities.reload}
         empty={!activities.loading && grouped.length === 0}
         emptyProps={{ icon: '📚', title: 'אין פעילויות בטווח שנבחר' }}
       >
         {grouped.map(([date, items]) => (
-          <Panel key={date} title={`${dayName(date)} · ${fmtDate(date)}`} flush>
+          <Panel key={date} title={`${dayName(date)} ${fmtDate(date)}`} flush>
             <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
               {items.map((activity) => (
                 <ActivityRow
@@ -214,17 +216,16 @@ function ActivityRow({ activity, onEdit, onDuplicate, onChanged }) {
       <div style={{ flex: 1, minWidth: 180 }}>
         <div className="bold">{activity.title ?? activity.type_name}</div>
         <div className="small muted">
-          {[activity.type_name, activity.site_name, activity.location_name].filter(Boolean).join(' · ')}
+          {[activity.type_name, activity.site_name, activity.location_name ?? activity.location_text].filter(Boolean).join(' · ')}
         </div>
-        {activity.owner_name && <div className="small">מעביר/ה: <span className="bold">{activity.owner_name}</span></div>}
+        {activity.owner_name && <div className="small">מעביר/ה: {activity.owner_name}</div>}
       </div>
 
       <div className="row" style={{ gap: 4 }}>
+        {activity.day_role === 'complementary' && <Tag tone="accent">משלימה</Tag>}
         {activity.series_id && <Tag tone="accent">יום {activity.series_index} מתוך {activity.series_count}</Tag>}
         <Tag>{activity.participant_count} משתתפים</Tag>
-        <Tag tone={activity.visibility === 'participants' ? '' : 'warn'}>
-          {VISIBILITY_LABELS[activity.visibility]}
-        </Tag>
+        {activity.visibility !== 'participants' && <Tag tone="warn">{VISIBILITY_LABELS[activity.visibility]}</Tag>}
         <Tag tone={statusTone(activity.status)}>{STATUS_NAMES[activity.status] ?? activity.status}</Tag>
         {!activity.prep_done && activity.status === 'scheduled' && <Tag tone="warn">דורש הכנה</Tag>}
       </div>
@@ -249,6 +250,42 @@ function ActivityRow({ activity, onEdit, onDuplicate, onChanged }) {
   );
 }
 
+/** מיקום מהרשימה, או מלל חופשי כשבחרו "מקום אחר" */
+const placeOf = (v) => ({
+  locationId: v.locationId && v.locationId !== OTHER ? v.locationId : null,
+  locationText: v.locationId === OTHER ? v.locationText.trim() || null : null,
+});
+
+/** השעות הפנויות ביום סביב הפעילות — לתצוגה מקדימה; השרת מחשב שוב */
+function freeParts({ from, to }, { startTime, endTime }) {
+  if (endTime <= startTime || startTime >= to || endTime <= from) return from < to ? [{ from, to }] : [];
+  return [{ from, to: startTime }, { from: endTime, to }].filter((g) => g.from < g.to);
+}
+
+function PlaceField({ value, locations, error, onChange }) {
+  return (
+    <div className={value.locationId === OTHER ? 'grid grid-2' : undefined}>
+      <Field label="מיקום">
+        {(props) => (
+          <select {...props} value={value.locationId} onChange={(e) => onChange({ locationId: e.target.value })}>
+            <option value="">כלל האתר</option>
+            {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+            <option value={OTHER}>מקום אחר…</option>
+          </select>
+        )}
+      </Field>
+      {value.locationId === OTHER && (
+        <Field label="איפה" required error={error}>
+          {(props) => (
+            <input {...props} type="text" maxLength={200} value={value.locationText} placeholder="למשל: מרלוג נתיבות"
+              onChange={(e) => onChange({ locationText: e.target.value })} />
+          )}
+        </Field>
+      )}
+    </div>
+  );
+}
+
 function ActivityForm({ activity, copyFrom, initial, onClose, onSaved, onDuplicate }) {
   const toast = useToast();
   const { can } = usePermissions();
@@ -262,7 +299,9 @@ function ActivityForm({ activity, copyFrom, initial, onClose, onSaved, onDuplica
 
   const [form, setForm] = useState({
     siteId: source?.site_id ?? initial?.siteId ?? '',
-    locationId: source?.location_id ?? '',
+    locationId: source?.location_id ?? (source?.location_text ? OTHER : ''),
+    locationText: source?.location_text ?? '',
+    dayRole: source?.day_role ?? 'primary',
     activityTypeId: source?.activity_type_id ?? '',
     title: source?.title ?? '',
     activityDate: activity?.activity_date
@@ -277,6 +316,14 @@ function ActivityForm({ activity, copyFrom, initial, onClose, onSaved, onDuplica
     domainId: source?.domain_id ?? '',
     notes: source?.notes ?? '',
   });
+  // השלמה ליום מלא: פעילות נוספת שנכנסת רק לשעות שנשארו פנויות
+  const [fill, setFill] = useState(null);
+  const startFill = () => setFill({
+    from: '08:00', to: '16:00', title: '', locationId: '', locationText: '',
+    activityTypeId: types.data?.items?.find((t) => t.id !== form.activityTypeId)?.id ?? form.activityTypeId,
+  });
+  const gaps = fill ? freeParts(fill, form) : [];
+
   // פעילות של כמה ימים — ביצירה בלבד; ברירת מחדל: ראשון עד חמישי
   const [multiDay, setMultiDay] = useState(false);
   const [untilDate, setUntilDate] = useState('');
@@ -322,7 +369,7 @@ function ActivityForm({ activity, copyFrom, initial, onClose, onSaved, onDuplica
     async () => {
       const body = {
         ...form,
-        locationId: form.locationId || null,
+        ...placeOf(form),
         ownerUserId: form.ownerUserId || null,
         domainId: form.domainId || null,
         title: form.title || null,
@@ -338,12 +385,18 @@ function ActivityForm({ activity, copyFrom, initial, onClose, onSaved, onDuplica
         if (dates.length === 0) throw new Error('אין בטווח שנבחר אף יום מימי השבוע שסומנו');
         Object.assign(body, { untilDate, weekdays });
       }
+      if (fill) {
+        body.fillDay = {
+          from: fill.from, to: fill.to, activityTypeId: fill.activityTypeId, title: fill.title || null, ...placeOf(fill),
+        };
+      }
       const out = await post('/api/activities', body, { idempotencyKey: newIdempotencyKey() });
+      const extra = out?.filled?.length ? `, ועוד ${out.filled.length} להשלמת היום` : '';
       onSaved(
-        out?.count > 1
+        extra && !(out.count > 1) ? `הפעילות נוצרה${extra}` : out?.count > 1
           ? out.status === 'approval_required'
             ? `נוצרו ${out.created} מתוך ${out.count} פעילויות; השאר ממתינות לאישור`
-            : `נוצרו ${out.count} פעילויות`
+            : `נוצרו ${out.count} פעילויות${extra}`
           : undefined,
       );
     },
@@ -423,7 +476,7 @@ function ActivityForm({ activity, copyFrom, initial, onClose, onSaved, onDuplica
         </>
       }
     >
-      <StateView loading={sites.loading || types.loading || detail.loading} error={sites.error ?? types.error ?? detail.error}>
+      <StateView loading={sites.first || types.first || detail.first} error={sites.error ?? types.error ?? detail.error}>
         <Field label="כותרת" hint="אופציונלי — בהיעדרה יוצג שם סוג הפעילות">
           {(props) => (
             <input {...props} type="text" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
@@ -527,17 +580,49 @@ function ActivityForm({ activity, copyFrom, initial, onClose, onSaved, onDuplica
           )}
         </Field>
 
-        <Field label="מיקום">
-          {(props) => (
-            <select {...props} value={form.locationId}
-              onChange={(e) => setForm({ ...form, locationId: e.target.value })}>
-              <option value="">כלל האתר</option>
-              {(siteDetail.data?.locations ?? []).map((l) => (
-                <option key={l.id} value={l.id}>{l.name}</option>
-              ))}
-            </select>
-          )}
+        <PlaceField value={form} locations={siteDetail.data?.locations ?? []} error={save.fieldErrors.locationText}
+          onChange={(place) => setForm({ ...form, ...place })} />
+
+        <Field label="מקומה ביום" hint="פעילות משלימה ממלאת את היום סביב הפעילות המרכזית">
+          <Segmented label="מקומה ביום" value={form.dayRole} onChange={(dayRole) => setForm({ ...form, dayRole })} options={DAY_ROLES} />
         </Field>
+
+        {!activity && (
+          <div className="field">
+            <label className="check">
+              <input type="checkbox" checked={!!fill} onChange={(e) => (e.target.checked ? startFill() : setFill(null))} />
+              <span>השלמה ליום מלא</span>
+            </label>
+            {fill && (
+              <div className="mt-3" style={{ padding: 14, background: 'var(--surface-2)', borderRadius: 'var(--radius)' }}>
+                <div className="grid grid-2">
+                  <Field label="היום מתחיל ב">
+                    {(props) => <input {...props} type="time" value={fill.from} onChange={(e) => setFill({ ...fill, from: e.target.value })} />}
+                  </Field>
+                  <Field label="ומסתיים ב">
+                    {(props) => <input {...props} type="time" value={fill.to} onChange={(e) => setFill({ ...fill, to: e.target.value })} />}
+                  </Field>
+                  <Field label="במה להשלים">
+                    {(props) => (
+                      <select {...props} value={fill.activityTypeId} onChange={(e) => setFill({ ...fill, activityTypeId: e.target.value })}>
+                        {(types.data?.items ?? []).map((t) => <option key={t.id} value={t.id}>{t.name_he}</option>)}
+                      </select>
+                    )}
+                  </Field>
+                  <Field label="כותרת">
+                    {(props) => <input {...props} type="text" value={fill.title} onChange={(e) => setFill({ ...fill, title: e.target.value })} />}
+                  </Field>
+                </div>
+                <PlaceField value={fill} locations={siteDetail.data?.locations ?? []} onChange={(place) => setFill({ ...fill, ...place })} />
+                <p className="small" style={{ margin: 0 }}>
+                  {gaps.length
+                    ? <>ההשלמה תיכנס בשעות <strong className="tnum">{gaps.map((g) => `${g.from}–${g.to}`).join(' ו־')}</strong>, לאותם משתתפים.</>
+                    : 'הפעילות ממלאת את כל היום, ולכן אין מה להשלים.'}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="divider" />
 
@@ -599,7 +684,7 @@ function ActivityForm({ activity, copyFrom, initial, onClose, onSaved, onDuplica
 /** אילוץ חוסם יום שלם כשהוא מכסה 00:00–23:59 */
 const fullDay = (c) => fmtClock(c.start_time) === '00:00' && fmtClock(c.end_time) >= '23:59';
 const constraintLabel = (c) =>
-  `${c.status === 'approved' ? '⛔' : '⏳'} ${c.type_name}${fullDay(c) ? '' : ` ${fmtClock(c.start_time)}–${fmtClock(c.end_time)}`}${c.status === 'approved' ? '' : ' (ממתין)'}`;
+  `${c.type_name}${fullDay(c) ? '' : ` ${fmtClock(c.start_time)}–${fmtClock(c.end_time)}`}${c.status === 'approved' ? '' : ' (ממתין)'}`;
 /** האם פעילות חופפת לאילוץ באותו יום */
 const clashes = (c, a) => fullDay(c) || (fmtClock(a.start_time) < fmtClock(c.end_time) && fmtClock(c.start_time) < fmtClock(a.end_time));
 
@@ -715,106 +800,93 @@ function TrainingBoard({ sites, onEdit }) {
     (data?.constraints ?? []).filter((c) => c.user_id === personId && c.date === date);
 
   return (
-    <Panel
-      title={period === 'day' ? 'לו״ז יומי' : period === 'month' ? 'לו״ז חודשי' : 'לו״ז שבועי'}
-      subtitle={layout === 'people'
-        ? 'מי מהמטמיעים נוכח באיזו פעילות, בכל יום. לחיצה על תא — שיוך לפעילות קיימת או פעילות חדשה'
-        : 'לכל פעילות בתקופה — מי שובץ אליה'}
-      actions={
-        <>
-          <Segmented
-            label="תצוגת הלו״ז"
-            value={layout}
-            onChange={setLayout}
-            options={[{ value: 'people', label: 'לפי מטמיע' }, { value: 'activity', label: 'לפי פעילות' }]}
-          />
-          <select value={siteId} onChange={(e) => { setSiteId(e.target.value); setPersonId(''); }} aria-label="בחירת אתר" style={{ width: 'auto', minWidth: 160 }}>
-            {sites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-          </select>
-          <select value={personId} onChange={(e) => setPersonId(e.target.value)} aria-label="סינון לפי מטמיע" style={{ width: 'auto' }}>
-            <option value="">כל המטמיעים</option>
-            {(board.data?.people ?? []).map((p) => <option key={p.id} value={p.id}>{p.full_name}</option>)}
-          </select>
-          <select value={typeId} onChange={(e) => setTypeId(e.target.value)} aria-label="סינון לפי סוג פעילות" style={{ width: 'auto' }}>
-            <option value="">כל סוגי הפעילות</option>
-            {(types.data?.items ?? []).map((t) => <option key={t.id} value={t.id}>{t.name_he}</option>)}
-          </select>
-          <Segmented
-            label="תקופה"
-            value={period}
-            onChange={setPeriod}
-            options={[{ value: 'day', label: 'יומי' }, { value: 'week', label: 'שבועי' }, { value: 'month', label: 'חודשי' }]}
-          />
-          <WeekNav
-            label={range.label}
-            onPrev={() => move(-1)}
-            onNext={() => move(1)}
-            onToday={() => setAnchor(today())}
-          />
-        </>
-      }
-      flush
-    >
+    <>
+    <div className="toolbar">
+      <Segmented
+        label="תצוגת הלו״ז"
+        value={layout}
+        onChange={setLayout}
+        options={[{ value: 'people', label: 'לפי מטמיע' }, { value: 'activity', label: 'לפי פעילות' }]}
+      />
+      <select value={siteId} onChange={(e) => { setSiteId(e.target.value); setPersonId(''); }} aria-label="בחירת אתר" style={{ width: 'auto', minWidth: 160 }}>
+        {sites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+      </select>
+      <select value={personId} onChange={(e) => setPersonId(e.target.value)} aria-label="סינון לפי מטמיע" style={{ width: 'auto' }}>
+        <option value="">כל המטמיעים</option>
+        {(board.data?.people ?? []).map((p) => <option key={p.id} value={p.id}>{p.full_name}</option>)}
+      </select>
+      <select value={typeId} onChange={(e) => setTypeId(e.target.value)} aria-label="סינון לפי סוג פעילות" style={{ width: 'auto' }}>
+        <option value="">כל סוגי הפעילות</option>
+        {(types.data?.items ?? []).map((t) => <option key={t.id} value={t.id}>{t.name_he}</option>)}
+      </select>
+      <Segmented
+        label="תקופה"
+        value={period}
+        onChange={setPeriod}
+        options={[{ value: 'day', label: 'יומי' }, { value: 'week', label: 'שבועי' }, { value: 'month', label: 'חודשי' }]}
+      />
+      <WeekNav
+        label={range.label}
+        onPrev={() => move(-1)}
+        onNext={() => move(1)}
+        onToday={() => setAnchor(today())}
+      />
+    </div>
+    <Panel flush>
       <StateView loading={board.loading && !data} error={board.error} onRetry={board.reload}
         empty={data && data.people.length === 0}
         emptyProps={{ icon: '👥', title: 'אין מטמיעים משויכים לאתר בתקופה הזו' }}>
         {data && layout === 'activity' && <ByActivity data={data} onEdit={onEdit} />}
         {data && layout === 'people' && (
-          <div className="roster-wrap" style={{ padding: '0 var(--space-3) var(--space-3)' }}>
-            <div className="roster-grid"
-              style={{ gridTemplateColumns: `minmax(130px, auto) repeat(${data.days.length}, minmax(140px, 1fr))` }}>
-              <div className="roster-corner">מטמיע</div>
-              {data.days.map((date) => (
-                <div key={date} className="roster-dayhead">
-                  {dayName(date)}
-                  <small className="tnum">{fmtDate(date)}</small>
-                  {data.phases[date] && <span className={`phase phase-${data.phases[date]}`}>{PHASE_NAMES[data.phases[date]]}</span>}
-                </div>
-              ))}
-
-              {/* כל הפעילויות של היום */}
-              <div className="roster-loc">פעילויות היום</div>
-              {data.days.map((date) => {
-                const list = data.activities.filter((a) => a.activity_date === date);
-                return (
-                  <div key={date} className="roster-day">
-                    {list.map((a) => (
-                      <button key={a.id} type="button" className="board-activity" onClick={() => onEdit(a)}
-                        title={[a.type_name, a.owner_name && `מעביר/ה: ${a.owner_name}`, a.location_name].filter(Boolean).join(' · ')}>
-                        <span className="tnum tiny">{fmtClock(a.start_time)}–{fmtClock(a.end_time)}</span>
-                        <span className="bold">{a.title || a.type_name}</span>
-                        <span className="tiny muted">
-                          {a.owner_name ? `${a.owner_name} · ` : ''}{a.participant_ids.length} נוכחים
-                        </span>
-                      </button>
+          <>
+            <div className={`refreshing${board.refreshing ? ' on' : ''}`} />
+            <div className="board-scroll">
+              <table className="board" style={{ minWidth: 150 + data.days.length * 130 }}>
+                <thead>
+                  <tr>
+                    <th className="corner" scope="col">מטמיע</th>
+                    {data.days.map((date) => (
+                      <th key={date} scope="col" className={date === today() ? 'is-today' : undefined}>
+                        {dayName(date)} <span className="tnum" style={{ fontWeight: 400 }}>{fmtDate(date)}</span>
+                        {data.phases[date] && <small>{PHASE_NAMES[data.phases[date]]}</small>}
+                      </th>
                     ))}
-                    {can('activities', 'create') && (
-                      <button type="button" className="roster-add"
-                        onClick={() => onEdit({ siteId, activityDate: date, targetIds: [] })}>
-                        + פעילות
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-
-              {data.people.map((person) => (
-                <PersonRow key={person.id} person={person} days={data.days} itemsFor={itemsFor}
-                  constraintsFor={constraintsFor}
-                  editable={editable} busy={toggle.busy}
-                  onRemove={(activity) => toggle.run(activity, person.id, false)}
-                  onOpen={(date) => setCell({ person, date })}
-                  onEdit={onEdit} />
-              ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">כל הפעילויות</th>
+                    {data.days.map((date) => (
+                      <td key={date}>
+                        {data.activities.filter((a) => a.activity_date === date).map((a) => (
+                          <button key={a.id} type="button" className={`act-card${a.day_role === 'complementary' ? ' soft' : ''}`} onClick={() => onEdit(a)}
+                            title={[a.type_name, a.owner_name && `מעביר/ה: ${a.owner_name}`, a.location_name].filter(Boolean).join(' · ')}>
+                            <strong>{a.title || a.type_name}</strong>
+                            <span className="tnum">{fmtClock(a.start_time)}–{fmtClock(a.end_time)}</span>
+                            {a.location_name && <span>{a.location_name}</span>}
+                            <span>{a.owner_name ? `${a.owner_name}, ` : ''}{a.participant_ids.length} נוכחים</span>
+                          </button>
+                        ))}
+                        {can('activities', 'create') && (
+                          <button type="button" className="slot-add" onClick={() => onEdit({ siteId, activityDate: date, targetIds: [] })}>
+                            <Plus size={13} aria-hidden="true" /> פעילות
+                          </button>
+                        )}
+                      </td>
+                    ))}
+                  </tr>
+                  {data.people.map((person) => (
+                    <PersonRow key={person.id} person={person} days={data.days} itemsFor={itemsFor}
+                      constraintsFor={constraintsFor}
+                      editable={editable} busy={toggle.busy}
+                      onRemove={(activity) => toggle.run(activity, person.id, false)}
+                      onOpen={(date) => setCell({ person, date })}
+                      onEdit={onEdit} />
+                  ))}
+                </tbody>
+              </table>
             </div>
-
-            <div className="legend mt-3">
-              <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--primary-ink)' }} />פעילות</span>
-              <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--surface-2)' }} />משמרת מהסידור</span>
-              <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--danger-bg)' }} />חפיפה</span>
-              <span className="legend-item">⛔ אילוץ שאושר · ⏳ ממתין לאישור</span>
-            </div>
-          </div>
+          </>
         )}
       </StateView>
 
@@ -832,6 +904,7 @@ function TrainingBoard({ sites, onEdit }) {
         />
       )}
     </Panel>
+    </>
   );
 }
 
@@ -862,7 +935,6 @@ function ByActivity({ data, onEdit }) {
                   {escorts.length > 0 && <div className="tiny muted">מלווים: {escorts.map((p) => p.name).join(', ')}</div>}
                 </td>
                 <td data-label="משובצים">
-                  <div className="small bold">{team.length}</div>
                   <div className="row" style={{ gap: 4 }}>
                     {team.map((p) => <Tag key={p.id}>{p.name}</Tag>)}
                   </div>
@@ -879,56 +951,55 @@ function ByActivity({ data, onEdit }) {
 
 function PersonRow({ person, days, itemsFor, constraintsFor, editable, busy, onRemove, onOpen, onEdit }) {
   return (
-    <>
-      <div className="roster-loc" title={person.domains ?? undefined}>
-        <div>
-          <div>{person.full_name}</div>
-          {person.domains && <div className="tiny muted" style={{ fontWeight: 400 }}>{person.domains}</div>}
-        </div>
-      </div>
+    <tr>
+      <th scope="row">{person.full_name}{person.domains && <small>{person.domains}</small>}</th>
       {days.map((date) => {
         const items = itemsFor(person.id, date);
         const blocks = constraintsFor(person.id, date);
         // פעילות שחופפת לאילוץ שאושר — מסומנת כבעיה
         const clash = (activity) => blocks.some((c) => c.status === 'approved' && clashes(c, activity));
-        const blocked = blocks.some((c) => c.status === 'approved');
         return (
-          <div key={date} className={`roster-slot board-cell ${blocked ? 'issue' : items.length ? 'covered' : 'vacant'}`}>
-            {blocks.map((c, i) => (
-              <span key={`c-${i}`} className={`board-constraint${c.status === 'approved' ? '' : ' pending'}`}>
-                {constraintLabel(c)}
-              </span>
-            ))}
-            {items.map((item) => item.kind === 'activity' ? (
-              <span key={`a-${item.activity.id}`} className={`roster-chip board-chip${item.overlap || clash(item.activity) ? ' issue' : ''}`}>
-                <button type="button" className="chip-name" onClick={() => onEdit(item.activity)}
-                  title={[item.activity.type_name, item.activity.owner_name && `מעביר/ה: ${item.activity.owner_name}`].filter(Boolean).join(' · ')}>
-                  <span className="tnum tiny">{fmtClock(item.start)}</span> {item.activity.title || item.activity.type_name}
-                </button>
-                {item.instructor && <Tag tone="accent">מעביר/ה</Tag>}
-                {editable && !item.instructor && (
-                  <button type="button" onClick={() => onRemove(item.activity)} disabled={busy}
-                    aria-label={`הסרת ${person.full_name} מ${item.activity.title || item.activity.type_name}`}>✕</button>
-                )}
-              </span>
-            ) : (
-              <span key={`s-${item.shift.id}`} className={`roster-chip board-shift${item.overlap ? ' issue' : ''}`}
-                title={item.shift.version_status === 'draft' ? 'מטיוטת הסידור' : 'מהסידור שפורסם'}>
-                <span className="tnum tiny">{fmtClock(item.start)}–{fmtClock(item.end)}</span>
-                {item.shift.shift_name ?? 'משמרת'} · {item.shift.location_name}
-              </span>
-            ))}
+          <td key={date} className={date === today() ? 'is-today' : undefined}>
+            {blocks.map((c, i) => <ConstraintChip key={`c-${i}`} constraint={c} />)}
+            {items.map((item) => {
+              const bad = item.overlap || (item.kind === 'activity' && clash(item.activity));
+              const why = bad ? (item.overlap ? 'חופף לפעילות או למשמרת אחרת' : 'חופף לאילוץ שאושר') : undefined;
+              return item.kind === 'activity' ? (
+                <div key={`a-${item.activity.id}`} className={`slot-person${bad ? ' issue' : ''}`} title={why}>
+                  <button type="button" className="name" onClick={() => onEdit(item.activity)}>
+                    <span className="tnum small muted">{fmtClock(item.start)}</span> {item.activity.title || item.activity.type_name}
+                    {item.instructor && <span className="small muted"> (מעביר/ה)</span>}
+                  </button>
+                  {editable && !item.instructor && (
+                    <button type="button" className="x" onClick={() => onRemove(item.activity)} disabled={busy}
+                      aria-label={`הסרת ${person.full_name} מ${item.activity.title || item.activity.type_name}`}><X size={13} /></button>
+                  )}
+                </div>
+              ) : (
+                <div key={`s-${item.shift.id}`} className={`slot-person${bad ? ' issue' : ''}`} style={{ background: 'var(--surface-3)' }}
+                  title={why ?? (item.shift.version_status === 'draft' ? 'מטיוטת הסידור' : 'מהסידור שפורסם')}>
+                  <span className="name"><span className="tnum small muted">{fmtClock(item.start)}</span> {item.shift.shift_name ?? 'משמרת'}, {item.shift.location_name}</span>
+                </div>
+              );
+            })}
             {editable && (
-              <button type="button" className="roster-add" onClick={() => onOpen(date)}
+              <button type="button" className="slot-add" onClick={() => onOpen(date)}
                 aria-label={`שיוך ${person.full_name} לפעילות ב${dayName(date)}`}>
-                + שיוך
+                <Plus size={13} aria-hidden="true" /> שיוך
               </button>
             )}
-          </div>
+          </td>
         );
       })}
-    </>
+    </tr>
   );
+}
+
+/** אילוץ בתא: אדום כשאושר, צהוב עם שעון חול כשממתין */
+function ConstraintChip({ constraint }) {
+  const approved = constraint.status === 'approved';
+  const Icon = approved ? Ban : Hourglass;
+  return <span className={`absence${approved ? '' : ' pending'}`}><Icon aria-hidden="true" /> {constraintLabel(constraint)}</span>;
 }
 
 function AssignDialog({ person, date, activities, constraints = [], busy, canCreate, onToggle, onCreate, onClose }) {
@@ -939,13 +1010,13 @@ function AssignDialog({ person, date, activities, constraints = [], busy, canCre
       width={520}
       footer={
         <>
-          {canCreate && <button type="button" className="btn btn-primary" onClick={onCreate}>+ פעילות חדשה ליום הזה</button>}
+          {canCreate && <button type="button" className="btn btn-primary" onClick={onCreate}><Plus /> פעילות חדשה ליום הזה</button>}
           <button type="button" className="btn btn-ghost" onClick={onClose}>סגירה</button>
         </>
       }
     >
       {constraints.length > 0 && (
-        <Notice icon="⛔" title="יש למטמיע אילוץ ביום הזה">
+        <Notice tone="warn" icon="⛔" title="יש למטמיע אילוץ ביום הזה">
           {constraints.map(constraintLabel).join(' · ')}
         </Notice>
       )}

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { query, withTransaction } from '../lib/db.js';
 import { AppError } from '../lib/errors.js';
 import { notify } from '../notifications/service.js';
+import { isGlobal } from '../permissions/scope.js';
 import { signUpload, signDownload, storageEnabled, MAX_FILE_BYTES } from '../lib/storage.js';
 
 /**
@@ -12,7 +13,8 @@ import { signUpload, signDownload, storageEnabled, MAX_FILE_BYTES } from '../lib
  * לא מקבל הודעה שהקובץ שלה עוד לא עלה.
  */
 
-const isManager = (p) => p.baseRole === 'manager';
+/** מי שרשאי לשלוח לכל המערכת, ולא רק למשויכים אליו */
+const isManager = (p) => isGlobal(p, 'updates', 'create');
 
 /** הנמענים שהשולח רשאי לשלוח אליהם */
 export async function allowedRecipients(principal) {

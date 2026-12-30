@@ -3,15 +3,19 @@ import { assertIfMatch } from '../lib/etag.js';
 import { AppError } from '../lib/errors.js';
 import { weekStartOf, addDays, today } from '../lib/time.js';
 import { siteRotations } from './rotation.js';
+import { operationalSites, siteReach } from '../permissions/scope.js';
 
 /** רשימת אתרים, מסוננת ל-Scope של המשתמש */
 export async function list(principal, { includeArchived = false } = {}) {
-  const isManager = principal.baseRole === 'manager';
+  // גם אתר שניתנה בו גישה למסך אחר (סידור, פעילויות…) מופיע בבוררים
+  const own = siteReach(principal, 'sites');
+  const extra = operationalSites(principal);
+  const reach = own === null || extra === null ? null : [...new Set([...own, ...extra])];
   return query(
     `select s.id, s.code, s.name, s.description, s.timezone, s.go_live_date,
             s.open_time, s.close_time, s.is_archived, s.row_version,
             s.availability_max_cannot, s.availability_max_prefer_not,
-            s.availability_deadline_weekday, s.availability_deadline_hour,
+            s.availability_deadline_weekday, s.availability_deadline_hour, s.availability_golive_only,
             st.code as status_code, st.name_he as status_name,
             (select count(*)::int from locations l
               where l.site_id = s.id and l.deleted_at is null and l.is_active) as location_count,
@@ -24,7 +28,7 @@ export async function list(principal, { includeArchived = false } = {}) {
         and ($1 or not s.is_archived)
         and ($2 or s.id = any($3::uuid[]))
       order by s.is_archived, s.go_live_date nulls last, s.name`,
-    [includeArchived, isManager, principal.scopes.siteIds],
+    [includeArchived, reach === null, reach ?? []],
   );
 }
 
@@ -130,14 +134,15 @@ export async function update(actor, siteId, input, req) {
          availability_max_prefer_not = coalesce($9, availability_max_prefer_not),
          availability_deadline_weekday = coalesce($10, availability_deadline_weekday),
          availability_deadline_hour = coalesce($11, availability_deadline_hour),
-         is_archived = coalesce($12, is_archived)
+         is_archived = coalesce($12, is_archived),
+         availability_golive_only = coalesce($13, availability_golive_only)
        where id = $1 returning *`,
       [
         siteId, input.name ?? null, input.description ?? null, statusId,
         input.goLiveDate ?? null, input.openTime ?? null, input.closeTime ?? null,
         input.maxCannot ?? null, input.maxPreferNot ?? null,
         input.deadlineWeekday ?? null, input.deadlineHour ?? null,
-        input.isArchived ?? null,
+        input.isArchived ?? null, input.availabilityGoliveOnly ?? null,
       ],
     );
     return site;

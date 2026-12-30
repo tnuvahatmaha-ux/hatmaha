@@ -5,7 +5,9 @@ import { evaluate } from '../rules/engine.js';
 import { evaluateAndExecute } from '../rules/exceptions.js';
 import { registerAction } from '../rules/actions.js';
 import { notify } from '../notifications/service.js';
+import { isWide, siteReach } from '../permissions/scope.js';
 import { assertIfMatch } from '../lib/etag.js';
+import { assertNotSelf } from '../lib/bulk.js';
 
 /**
  * בקשות אילוץ — חופשה, אילוץ שעות, מחלה.
@@ -41,9 +43,10 @@ const BASE_SELECT = `
 
 /** רשימה, מסוננת ל-Scope האפקטיבי של הקורא (AC-13) */
 export async function list(principal, filters = {}) {
-  const isManager = principal.baseRole === 'manager';
+  const sites = siteReach(principal, 'requests');
   // מטמיע ומוביל רואים רק את הבקשות של עצמם — לא של מי שעובד איתם באותו אתר
-  const selfOnly = ['implementer', 'lead'].includes(principal.baseRole);
+  // (אלא אם הוענקה להם הרשאה רחבה ללשונית הבקשות)
+  const selfOnly = ['implementer', 'lead'].includes(principal.baseRole) && !isWide(principal, 'requests');
   return query(
     `${BASE_SELECT}
        and ($1 or cr.user_id = $2 or cr.user_id = any($3::uuid[]) or cr.site_id = any($4::uuid[]))
@@ -55,10 +58,10 @@ export async function list(principal, filters = {}) {
      order by cr.constraint_date desc, cr.created_at desc
      limit $10`,
     [
-      isManager,
+      sites === null,
       principal.userId,
       selfOnly ? [] : principal.scopes.assignedUserIds,
-      selfOnly ? [] : principal.scopes.siteIds,
+      selfOnly ? [] : (sites ?? []),
       filters.status ? String(filters.status).split(',') : null,
       filters.userId ?? null,
       filters.siteId ?? null,
@@ -313,6 +316,7 @@ export async function decide(actor, requestId, { decision, comment, traceId }) {
   return withTransaction({ actorId: actor.userId, traceId }, async (tx) => {
     const row = await tx.lock('constraint_requests', requestId);
     if (!row || row.deleted_at) throw new AppError('E_NOT_FOUND', 'הבקשה המבוקשת לא נמצאה');
+    assertNotSelf(actor, row.user_id);
 
     if (row.status !== 'submitted') {
       // אידמפוטנטי: החלטה חוזרת מחזירה את מה שכבר נקבע

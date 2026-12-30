@@ -1,29 +1,32 @@
 import { useEffect, useState } from 'react';
-import { useApi } from '../lib/useApi.js';
+import { Download, NotebookPen } from 'lucide-react';
+import { useApi, useAction } from '../lib/useApi.js';
 import { usePermissions } from '../context/PermissionsContext.jsx';
-import { ViewHead } from '../components/layout/AppLayout.jsx';
-import { ChevronLeft, ChevronRight, Download } from 'lucide-react';
+import { ViewHead, Person } from '../components/layout/AppLayout.jsx';
 import { download } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
-import { Panel, StateView, Tag, Notice, Segmented } from '../components/ui/index.jsx';
+import { Panel, StateView, Tag, Segmented, WeekNav } from '../components/ui/index.jsx';
 import { fmtDate, dayName, today, addDays, weekStartOf, weekDays, fmtWeekRange } from '../lib/format.js';
 
 /**
- * לו״ז צוותי.
+ * לו״ז צוותי: תחומים בצד, ימים ומשמרות בכותרת. אפשר גם לפי אדם או כרשימה.
  *
  * השדות המוצגים נקבעים בהגדרות והשרת מחזיר רק אותם — מזעור המידע נאכף
  * בשרת ולא בהסתרה בלקוח. אין כאן סיבות אילוץ ואין הערות פרטיות (§7, §14).
- *
- * שתי תצוגות: רשימה לפי יום, ומטריצה של אנשים × ימים. שתיהן ניתנות לייצוא.
  */
+const CATEGORIES = [
+  { id: 'morning', label: 'בוקר' }, { id: 'afternoon', label: 'ערב' }, { id: 'night', label: 'לילה' },
+];
+const LABELS = { name: 'שם', activity: 'פעילות', location: 'מיקום', time: 'שעות', domain: 'תחום', status: 'סטטוס' };
+const small = () => window.matchMedia?.('(max-width: 860px)').matches ?? false;
+
 export default function TeamSchedule() {
   const { role } = usePermissions();
   const toast = useToast();
   const [siteId, setSiteId] = useState('');
   const [date, setDate] = useState(today());
-  const [mode, setMode] = useState('day');
-  const [layout, setLayout] = useState('list');
-  const [exporting, setExporting] = useState(false);
+  const [layout, setLayout] = useState(() => (small() ? 'list' : 'domain'));
+  const [mode, setMode] = useState(() => (small() ? 'day' : 'week'));
   // מדריך: כל הצוות באתר, או רק המטמיעים שמשויכים אליו
   const [scope, setScope] = useState(role === 'mentor' ? 'mine' : 'all');
 
@@ -35,230 +38,167 @@ export default function TeamSchedule() {
   }, [options, siteId]);
 
   const weekStart = weekStartOf(date);
-  // מטריצה היא תמיד שבועית — ביום אחד אין לה ערך מעבר לרשימה
-  const effectiveMode = layout === 'matrix' ? 'week' : mode;
-  const range = effectiveMode === 'week' ? { from: weekStart, to: addDays(weekStart, 6) } : { date };
-  const schedule = useApi(siteId ? '/api/schedule/team' : null, {
-    siteId, ...range, ...(scope === 'mine' ? { mine: '1' } : {}),
-  });
+  const range = mode === 'week' ? { from: weekStart, to: addDays(weekStart, 6) } : { date };
+  const query = { siteId, ...range, ...(scope === 'mine' ? { mine: '1' } : {}) };
+  const schedule = useApi(siteId ? '/api/schedule/team' : null, query);
   const entries = schedule.data?.entries ?? [];
+  const leads = schedule.data?.leads ?? [];
   const fields = schedule.data?.fields ?? [];
+  const days = mode === 'week' ? weekDays(weekStart) : [date];
+  // לפי אדם אפשר רק כשההגדרות מתירות להציג שמות
+  const byPerson = fields.includes('name') || !schedule.data;
+  const view = layout === 'person' && !byPerson ? 'domain' : layout;
+  const shift = (n) => setDate(addDays(date, mode === 'week' ? 7 * n : n));
 
-  const labels = {
-    name: 'שם', activity: 'פעילות', location: 'מיקום',
-    status: 'סטטוס', time: 'שעות', domain: 'תחום',
-  };
-  const columns = ['name', 'activity', 'location', 'time', 'domain', 'status'].filter(
-    (key) => fields.includes(key) || (key === 'location' && fields.includes('site')),
+  const exportXlsx = useAction(
+    () => download('/api/schedule/team/export.xlsx', query, `לוז-צוות-${range.from ?? date}.xlsx`),
+    { onError: (err) => toast.error(err) },
   );
-
-  // מטריצה דורשת לדעת מי האדם — כשהשם אינו מותר בהגדרות, יש רק רשימה
-  const canMatrix = fields.includes('name');
-  const showMatrix = layout === 'matrix' && canMatrix;
-
-  const days = effectiveMode === 'week' ? weekDays(weekStart) : [date];
-  const byDay = days.map((d) => ({ day: d, items: entries.filter((e) => (e.date ?? date) === d) }));
-  const shift = (n) => setDate(addDays(date, effectiveMode === 'week' ? 7 * n : n));
-
-  const exportCsv = async () => {
-    setExporting(true);
-    try {
-      await download(
-        '/api/schedule/team/export',
-        { siteId, ...range, ...(scope === 'mine' ? { mine: '1' } : {}), layout: showMatrix ? 'matrix' : 'list' },
-        `לוז-צוות-${range.from ?? range.date}.csv`,
-      );
-    } catch (err) {
-      toast.error(err);
-    } finally {
-      setExporting(false);
-    }
-  };
 
   return (
     <>
       <ViewHead
         title="לו״ז צוות"
-        subtitle={scope === 'mine' ? 'המטמיעים שמשויכים אליך' : 'מי עובד באתר — מידע צוותי מותר בלבד'}
         actions={
-          <select
-            value={siteId}
-            onChange={(e) => setSiteId(e.target.value)}
-            aria-label="בחירת אתר"
-            style={{ width: 'auto', minWidth: 180 }}
-          >
-            {options.length === 0 && <option value="">אין אתרים זמינים</option>}
-            {options.map((site) => <option key={site.id} value={site.id}>{site.name}</option>)}
-          </select>
+          <>
+            <select value={siteId} onChange={(e) => setSiteId(e.target.value)} aria-label="בחירת אתר" style={{ width: 'auto', minWidth: 160 }}>
+              {options.length === 0 && <option value="">אין אתרים זמינים</option>}
+              {options.map((site) => <option key={site.id} value={site.id}>{site.name}</option>)}
+            </select>
+            <WeekNav
+              label={mode === 'week' ? fmtWeekRange(weekStart) : `${dayName(date)} ${fmtDate(date)}`}
+              onPrev={() => shift(-1)} onNext={() => shift(1)} onToday={() => setDate(today())}
+            />
+          </>
         }
       />
 
-      <div className="row" style={{ marginBlockEnd: 'var(--space-4)', gap: 'var(--space-3)' }}>
+      <div className="toolbar">
+        <Segmented label="תצוגה" value={view} onChange={setLayout} options={[
+          { value: 'domain', label: 'לפי תחום' },
+          ...(byPerson ? [{ value: 'person', label: 'לפי אדם' }] : []),
+          { value: 'list', label: 'רשימה' },
+        ]} />
+        <Segmented label="טווח" value={mode} onChange={setMode} options={[{ value: 'day', label: 'יום' }, { value: 'week', label: 'שבוע' }]} />
         {role === 'mentor' && (
-          <Segmented
-            label="מי מוצג"
-            value={scope}
-            onChange={setScope}
-            options={[{ value: 'mine', label: 'המטמיעים שלי' }, { value: 'all', label: 'כל הצוות' }]}
-          />
+          <Segmented label="מי מוצג" value={scope} onChange={setScope}
+            options={[{ value: 'mine', label: 'המטמיעים שלי' }, { value: 'all', label: 'כל הצוות' }]} />
         )}
-        <Segmented
-          label="סוג תצוגה"
-          value={layout}
-          onChange={setLayout}
-          options={[{ value: 'list', label: 'רשימה' }, { value: 'matrix', label: 'מטריצה' }]}
-        />
-        {layout === 'list' && (
-          <Segmented
-            label="תצוגה"
-            value={mode}
-            onChange={setMode}
-            options={[{ value: 'day', label: 'יום' }, { value: 'week', label: 'שבוע' }]}
-          />
-        )}
-        <div className="row row-end">
-          <button type="button" className="btn btn-sm btn-icon" onClick={() => shift(-1)} aria-label="הקודם">
-            <ChevronRight size={16} />
-          </button>
-          {effectiveMode === 'day' ? (
-            <input type="date" value={date} onChange={(e) => setDate(e.target.value)} aria-label="תאריך" style={{ width: 'auto' }} />
-          ) : (
-            <span className="bold small tnum nowrap">{fmtWeekRange(weekStart)}</span>
-          )}
-          <button type="button" className="btn btn-sm btn-icon" onClick={() => shift(1)} aria-label="הבא">
-            <ChevronLeft size={16} />
-          </button>
-          <button type="button" className="btn btn-sm" onClick={() => setDate(today())}>היום</button>
-          <button type="button" className="btn btn-sm" onClick={exportCsv} disabled={!siteId || exporting}>
-            <Download size={15} /> {exporting ? 'מייצא…' : 'ייצוא'}
-          </button>
-        </div>
+        <button type="button" className="btn row-end" onClick={() => exportXlsx.run()} disabled={!siteId || exportXlsx.busy}>
+          <Download /> {exportXlsx.busy ? 'מייצא…' : 'ייצוא לאקסל'}
+        </button>
       </div>
 
-      <Notice icon="🔒">
-        <span className="small">
-          מוצגים שם, פעילות, מיקום וסטטוס בלבד. סיבות חופשה והערות אישיות
-          אינן נחשפות בלו״ז הצוותי.
-        </span>
-      </Notice>
+      {(schedule.data?.weekNotes ?? []).map((n) => (
+        <div key={n.week_start} className="note-strip"><NotebookPen size={17} aria-hidden="true" /><div>{n.note}</div></div>
+      ))}
 
       <StateView
-        loading={schedule.loading || siteList.loading}
+        loading={schedule.first || siteList.first}
+        skeleton
         error={schedule.error ?? siteList.error}
         onRetry={schedule.reload}
-        empty={!schedule.loading && entries.length === 0 && (effectiveMode === 'day' || showMatrix)}
-        emptyProps={{ icon: '👥', title: effectiveMode === 'day' ? 'אין פעילות מתוכננת ביום הזה' : 'אין פעילות מתוכננת בשבוע הזה' }}
+        empty={!schedule.loading && entries.length === 0 && leads.length === 0}
+        emptyProps={{ icon: '👥', title: mode === 'day' ? 'אין פעילות מתוכננת ביום הזה' : 'אין פעילות מתוכננת בשבוע הזה' }}
       >
-        {layout === 'matrix' && !canMatrix && !schedule.loading && (
-          <Notice icon="ℹ️">
-            <span className="small">תצוגת מטריצה מחייבת הצגת שמות בלו״ז הצוותי (הגדרות ← מערכת). מוצגת רשימה.</span>
-          </Notice>
-        )}
-        {showMatrix ? (
-          <TeamMatrix days={days} entries={entries} leads={schedule.data?.leads ?? []} />
-        ) : byDay.map(({ day, items }) => (
-          <Panel key={day} title={`${dayName(day)} · ${fmtDate(day)}`} flush>
-            {items.length === 0 ? (
-              <p className="small muted" style={{ padding: '4px 20px 16px' }}>אין פעילות מתוכננת</p>
-            ) : (
-              <div className="table-wrap">
-                <table className="table table-cards">
-                  <thead>
-                    <tr>{columns.map((key) => <th key={key}>{labels[key]}</th>)}</tr>
-                  </thead>
-                  <tbody>
-                    {items.map((entry, index) => (
-                      <tr key={index}>
-                        {columns.map((key) => (
-                          <td key={key} data-label={labels[key]} className={key === 'name' ? 'bold' : ''}>
-                            {key === 'status'
-                              ? <Tag tone={entry.kind === 'shift' ? 'accent' : ''}>{entry[key]}</Tag>
-                              : (entry[key] ?? '—')}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Panel>
-        ))}
+        {view === 'list'
+          ? <TeamList days={days} entries={entries} fields={fields} />
+          : <TeamMatrix days={days} entries={entries} leads={leads} by={view} />}
       </StateView>
     </>
   );
 }
 
-/** מטריצה: שורה לכל אדם, עמודה לכל יום, ובכל תא מה שיש לו באותו יום */
-function TeamMatrix({ days, entries, leads }) {
-  const people = [];
-  const seen = new Set();
-  for (const e of entries) {
-    if (seen.has(e.personId)) continue;
-    seen.add(e.personId);
-    people.push({ id: e.personId, name: e.name });
-  }
-  people.sort((a, b) => String(a.name).localeCompare(String(b.name), 'he'));
+/** מטריצה. בכל יום מוצגות רק המשמרות שיש בו, ולפחות אחת. אותו מבנה כמו באקסל. */
+function TeamMatrix({ days, entries, leads, by }) {
+  const columns = days.flatMap((day) => {
+    const used = CATEGORIES.filter((c) => entries.some((e) => e.date === day && e.category === c.id));
+    return (used.length ? used : [CATEGORIES[0]]).map((c, i) => ({ day, first: i === 0, ...c }));
+  });
+  const spans = days.map((day) => ({ day, span: columns.filter((c) => c.day === day).length }));
+  const keyOf = (e) => (by === 'person' ? e.name : e.domain) || 'כללי';
+  const rows = [...new Set(entries.map(keyOf))]
+    .sort((a, b) => (a === 'כללי') - (b === 'כללי') || a.localeCompare(b, 'he'));
+  const now = today();
 
   return (
     <Panel flush>
-      <div className="roster-wrap" style={{ padding: 'var(--space-3)' }}>
-        <div className="roster-grid"
-          style={{ gridTemplateColumns: `minmax(130px, auto) repeat(${days.length}, minmax(130px, 1fr))` }}>
-          <div className="roster-corner">שם</div>
-          {days.map((d) => (
-            <div key={d} className="roster-dayhead">
-              {dayName(d)}
-              <small className="tnum">{fmtDate(d)}</small>
-            </div>
-          ))}
-
-          {leads.length > 0 && (
-            <>
-              <div className="roster-loc roster-leads-head" title="המדריכים שמלווים את הצוות — לפי תחום">מלווים</div>
-              {days.map((d) => {
-                const dayLeads = leads.filter((l) => l.date === d);
-                return (
-                  <div key={d} className="roster-slot board-cell roster-leads">
-                    {dayLeads.map((l) => (
-                      <span key={`${l.personId}-${l.domain}`} className="roster-chip board-chip">
-                        <span className="tiny muted">{l.domain}</span>
-                        <span>{l.name}</span>
-                      </span>
+      <div className="board-scroll">
+        <table className="board" style={{ minWidth: 140 + columns.length * 128 }}>
+          <thead>
+            <tr>
+              <th className="corner" rowSpan={2} scope="col">{by === 'person' ? 'שם' : 'תחום'}</th>
+              {spans.map(({ day, span }) => (
+                <th key={day} colSpan={span} scope="colgroup" className={day === now ? 'is-today' : undefined}>
+                  {dayName(day)} <span className="tnum" style={{ fontWeight: 400 }}>{fmtDate(day)}</span>
+                </th>
+              ))}
+            </tr>
+            <tr>{columns.map((c) => <th key={c.day + c.id} scope="col" className={`sh-${c.id}`}>{c.label}</th>)}</tr>
+          </thead>
+          <tbody>
+            {leads.length > 0 && (
+              <tr>
+                <th scope="row">מלווים</th>
+                {spans.map(({ day, span }) => (
+                  <td key={day} colSpan={span}>
+                    {leads.filter((l) => l.date === day).map((l) => (
+                      <div key={`${l.personId}-${l.domain}`} className="board-entry"><strong>{l.name}</strong><small>{l.domain}</small></div>
                     ))}
-                  </div>
-                );
-              })}
-            </>
-          )}
-
-          {people.map((person) => (
-            <TeamMatrixRow key={person.id} person={person} days={days} entries={entries} />
-          ))}
-        </div>
+                  </td>
+                ))}
+              </tr>
+            )}
+            {rows.map((row) => (
+              <tr key={row}>
+                <th scope="row">{row}</th>
+                {columns.map((c) => (
+                  <td key={c.day + c.id} className={`sh-${c.id}`}>
+                    {entries.filter((e) => keyOf(e) === row && e.date === c.day && e.category === c.id).map((e, i) => (
+                      <div key={i} className="board-entry" title={[e.name, e.activity, e.location, e.time, e.status].filter(Boolean).join(' · ')}>
+                        <strong>{by === 'person' ? (e.activity ?? e.status) : (e.name ?? e.activity ?? e.status)}</strong>
+                        <small>{[by === 'person' ? e.domain : e.name && e.activity, e.location].filter(Boolean).join(' · ')}</small>
+                        {e.time && <small className="tnum">{e.time}</small>}
+                      </div>
+                    ))}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
     </Panel>
   );
 }
 
-function TeamMatrixRow({ person, days, entries }) {
-  return (
-    <>
-      <div className="roster-loc">{person.name}</div>
-      {days.map((d) => {
-        const items = entries.filter((e) => e.personId === person.id && e.date === d);
-        return (
-          <div key={d} className={`roster-slot board-cell ${items.length ? 'covered' : 'vacant'}`}>
-            {items.map((e, i) => (
-              <span key={i} className={`roster-chip ${e.kind === 'shift' ? 'board-shift' : 'board-chip'}`}
-                title={[e.activity, e.location, e.status, e.domain].filter(Boolean).join(' · ') || undefined}>
-                {e.time && <span className="tnum tiny">{e.time}</span>}
-                <span>{[e.activity, e.location].filter(Boolean).join(' · ') || e.status || '—'}</span>
-              </span>
-            ))}
+function TeamList({ days, entries, fields }) {
+  const columns = Object.keys(LABELS).filter((k) => fields.includes(k) || (k === 'location' && fields.includes('site')));
+  return days.map((day) => {
+    const items = entries.filter((e) => e.date === day);
+    return (
+      <Panel key={day} title={`${dayName(day)} ${fmtDate(day)}`} flush>
+        {items.length === 0 ? <p className="small muted" style={{ padding: '10px 18px 14px' }}>אין פעילות מתוכננת</p> : (
+          <div className="table-wrap">
+            <table className="table table-cards">
+              <thead><tr>{columns.map((key) => <th key={key}>{LABELS[key]}</th>)}</tr></thead>
+              <tbody>
+                {items.map((entry, i) => (
+                  <tr key={i}>
+                    {columns.map((key) => (
+                      <td key={key} data-label={LABELS[key]}>
+                        {key === 'name' ? <Person name={entry.name} size={26} />
+                          : key === 'status' ? <Tag tone={entry.kind === 'shift' ? 'accent' : ''}>{entry.status}</Tag>
+                            : key === 'time' ? <span className="tnum">{entry.time ?? '—'}</span> : (entry[key] ?? '—')}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-        );
-      })}
-    </>
-  );
+        )}
+      </Panel>
+    );
+  });
 }

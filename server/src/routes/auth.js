@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { requireAuth } from '../middleware/requireAuth.js';
 import { capabilities, effectiveMatrix } from '../permissions/engine.js';
 import { loadPrincipal } from '../permissions/repository.js';
+import { isGlobal, isWide, peopleReach } from '../permissions/scope.js';
 import { query, queryOne } from '../lib/db.js';
 import { missingMigrations } from './health.js';
 
@@ -86,16 +87,38 @@ authRouter.get('/me', async (req, res) => {
 });
 
 /**
+ * כמה רחבה כל הרשאה, מעבר ל"מותר / אסור":
+ *   wide   — כל המערכת או אתרים שהוענקו במפורש (מסכי ניהול)
+ *   others — גם אנשים אחרים מלבדי, למשל הצוות של מדריך
+ */
+function reachOf(principal, caps) {
+  const out = {};
+  for (const [resource, actions] of Object.entries(caps)) {
+    for (const action of actions) {
+      const reach = peopleReach(principal, resource, action);
+      const level = isGlobal(principal, resource, action) ? 'all'
+        : isWide(principal, resource, action) ? 'sites'
+          : reach.userIds.length > 1 || principal.entries.some((e) => e.resource === resource
+              && e.effect === 'allow' && e.scope_type === 'assigned_users') ? 'team' : 'own';
+      (out[resource] ??= {})[action] = level;
+    }
+  }
+  return out;
+}
+
+/**
  * ההרשאות האפקטיביות שלי.
  *
  * הלקוח משתמש בהן כדי להסתיר פריטי ניווט וכפתורים — אבל השרת בודק שוב
  * בכל בקשה. הסתרה בלקוח היא נוחות, לא אכיפה.
  */
 authRouter.get('/effective-permissions', async (req, res) => {
+  const caps = capabilities(req.user);
   res.json({
     userId: req.user.userId,
     baseRole: req.user.baseRole,
-    capabilities: capabilities(req.user),
+    capabilities: caps,
+    reach: reachOf(req.user, caps),
     matrix: effectiveMatrix(req.user),
   });
 });

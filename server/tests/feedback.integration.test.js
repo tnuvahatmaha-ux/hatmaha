@@ -42,8 +42,8 @@ describeDb('משוב משתמשים — מקצה לקצה', () => {
       outsider = await createUser(tx, { email: 'o@t.local', fullName: 'זר' });
 
       const [site] = await tx.query(
-        `insert into sites (name, status_id, open_time, close_time, go_live_date)
-         select 'מרכז', id, '00:00', '23:59', $1::date from site_statuses where code='training'
+        `insert into sites (name, status_id, open_time, close_time, go_live_date, availability_golive_only)
+         select 'מרכז', id, '00:00', '23:59', $1::date, false from site_statuses where code='training'
          returning id`,
         [addDays(nextWeekStart(), 3)], // העלייה לאוויר באמצע השבוע הבא
       );

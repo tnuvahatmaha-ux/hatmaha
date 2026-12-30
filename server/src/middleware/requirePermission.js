@@ -1,4 +1,4 @@
-import { decide } from '../permissions/engine.js';
+import { decideFor } from '../permissions/scope.js';
 import { AppError } from '../lib/errors.js';
 import { recordDenial } from '../audit/service.js';
 
@@ -19,7 +19,7 @@ export function requirePermission(resource, action, scopeResolver) {
   const middleware = async (req, _res, next) => {
     try {
       const ctx = scopeResolver ? (await scopeResolver(req)) ?? {} : {};
-      const decision = decide(req.user, resource, action, ctx);
+      const decision = await decideFor(req.user, resource, action, ctx);
 
       if (!decision.allowed) {
         // כל סירוב נרשם ב-Audit. §16 דורש כיסוי בדיקות אבטחה לגישה ישירה

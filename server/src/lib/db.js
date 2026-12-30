@@ -89,6 +89,7 @@ export async function queryRequired(sql, params = [], message = 'הפריט המ
 export async function withTransaction(ctx, fn) {
   const client = await pool.connect();
   const tx = makeTx(client);
+  tx.actorId = ctx.actorId ?? null;
   // פעולות שאסור שיקרו לפני שהטרנזקציה נשמרה (למשל Push לטלפון) — רצות רק אחרי commit
   const afterCommit = [];
   tx.afterCommit = (fn) => afterCommit.push(fn);

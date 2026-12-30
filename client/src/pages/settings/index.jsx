@@ -59,9 +59,8 @@ export default function Settings() {
     <>
       <ViewHead
         title="הגדרות"
-        subtitle="ניהול תחומים, קטלוגים, חוקיות, מדריכים והרשאות — ללא שינוי קוד"
-        actions={
-          <div className="seg" role="tablist" aria-label="מסכי ההגדרות">
+      />
+          <div className="seg settings-tabs" role="tablist" aria-label="מסכי ההגדרות">
             {available.map((tab) => (
               <button
                 key={tab.id}
@@ -76,8 +75,6 @@ export default function Settings() {
               </button>
             ))}
           </div>
-        }
-      />
       <Component />
     </>
   );

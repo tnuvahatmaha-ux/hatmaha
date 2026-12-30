@@ -2,6 +2,7 @@ import { query, withTransaction } from '../lib/db.js';
 import { AppError } from '../lib/errors.js';
 import { randomUUID } from 'node:crypto';
 import { notify } from '../notifications/service.js';
+import { isGlobal } from '../permissions/scope.js';
 import { signUpload, signDownload, storageEnabled, MAX_FILE_BYTES } from '../lib/storage.js';
 
 /**
@@ -16,7 +17,8 @@ import { signUpload, signDownload, storageEnabled, MAX_FILE_BYTES } from '../lib
  * התראה משלה תמיד.
  */
 
-const isManager = (p) => p.baseRole === 'manager';
+/** מי שמנהל קבוצות בכל המערכת, ולא רק בתחומי האחריות שלו */
+const isManager = (p) => isGlobal(p, 'chat', 'edit');
 
 async function requireMember(run, groupId, userId) {
   const [row] = await run(
@@ -214,7 +216,7 @@ export async function send(actor, groupId, body, { requiresAck = false, attachme
   }
   if (!body && !attachment) throw new AppError('E_VALIDATION', 'ההודעה ריקה');
   const preview = body ? body.slice(0, 120) : `📎 ${attachment.fileName}`;
-  if (requiresAck && actor.baseRole === 'implementer') {
+  if (requiresAck && actor.baseRole === 'implementer' && !isManager(actor)) {
     throw new AppError('E_FORBIDDEN', 'מטמיע אינו יכול לבקש אישור קריאה');
   }
   return withTransaction({ actorId: actor.userId }, async (tx) => {

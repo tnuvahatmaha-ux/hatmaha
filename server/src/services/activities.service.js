@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { query, withTransaction } from '../lib/db.js';
 import { toInstants, addDays } from '../lib/time.js';
 import { AppError } from '../lib/errors.js';
+import { evaluate } from '../rules/engine.js';
 import { evaluateAndExecute } from '../rules/exceptions.js';
 import { registerAction } from '../rules/actions.js';
 import { notify } from '../notifications/service.js';
 import { assertIfMatch } from '../lib/etag.js';
+import { isWide, siteReach } from '../permissions/scope.js';
 
 /**
  * פעילויות: הדרכות, תצפיות ותרגולים.
@@ -20,7 +22,7 @@ const SELECT = `
          a.activity_date, a.start_time, a.end_time, a.starts_at, a.ends_at,
          a.audience::text as audience, a.visibility::text as visibility, a.status,
          a.owner_user_id, a.domain_id, a.sub_category_id, a.prep_done, a.notes,
-         a.row_version, a.series_id,
+         a.row_version, a.series_id, a.location_text, a.day_role, a.parent_activity_id,
          case when a.series_id is not null then
            (select count(*)::int from activities s2
              where s2.series_id = a.series_id and s2.deleted_at is null) end as series_count,
@@ -29,8 +31,8 @@ const SELECT = `
              where s2.series_id = a.series_id and s2.deleted_at is null
                and s2.activity_date <= a.activity_date) end as series_index,
          at.name_he as type_name, at.code as type_code,
-         s.name as site_name, l.name as location_name, d.name as domain_name,
-         owner.full_name as owner_name,
+         s.name as site_name, coalesce(nullif(btrim(a.location_text), ''), l.name) as location_name,
+         d.name as domain_name, owner.full_name as owner_name,
          (select count(*)::int from activity_participants ap
            where ap.activity_id = a.id) as participant_count
     from activities a
@@ -42,7 +44,7 @@ const SELECT = `
    where a.deleted_at is null`;
 
 export async function list(principal, filters = {}) {
-  const isManager = principal.baseRole === 'manager';
+  const sites = siteReach(principal, 'activities');
   return query(
     `${SELECT}
        and ($1 or a.site_id = any($2::uuid[]) or a.owner_user_id = $3
@@ -50,7 +52,7 @@ export async function list(principal, filters = {}) {
                         where ap.activity_id = a.id
                           and (ap.user_id = $3 or ap.user_id = any($4::uuid[]))))
        -- פעילות "למנהלים בלבד" או טיוטה אינה נחשפת למשתתפים (§7)
-       and ($1 or a.visibility <> 'managers_only')
+       and ($11 or a.visibility <> 'managers_only')
        and ($5::uuid is null or a.site_id = $5)
        and ($6::date is null or a.activity_date >= $6)
        and ($7::date is null or a.activity_date <= $7)
@@ -59,9 +61,10 @@ export async function list(principal, filters = {}) {
      order by a.activity_date, a.start_time
      limit $10`,
     [
-      isManager, principal.scopes.siteIds, principal.userId, principal.scopes.assignedUserIds,
+      sites === null, sites ?? [], principal.userId, principal.scopes.assignedUserIds,
       filters.siteId ?? null, filters.from ?? null, filters.to ?? null,
       filters.typeId ?? null, filters.status ?? null, filters.limit ?? 200,
+      isWide(principal, 'activities', 'edit'),
     ],
   );
 }
@@ -164,14 +167,14 @@ export function seriesDates(fromDate, untilDate, weekdays) {
 export async function save(actor, input, { req, traceId } = {}) {
   if (input.id || !input.untilDate || input.untilDate === input.activityDate) {
     return withTransaction({ actorId: actor.userId, traceId }, (tx) =>
-      saveOne(tx, actor, input, { req, traceId }));
+      saveWithFill(tx, actor, input, { req, traceId }));
   }
 
   const dates = seriesDates(input.activityDate, input.untilDate, input.weekdays);
   if (dates.length === 0) throw new AppError('E_VALIDATION', 'אין בטווח שנבחר אף יום מימי השבוע שסומנו');
   if (dates.length === 1) {
     return withTransaction({ actorId: actor.userId, traceId }, (tx) =>
-      saveOne(tx, actor, { ...input, activityDate: dates[0] }, { traceId }));
+      saveWithFill(tx, actor, { ...input, activityDate: dates[0] }, { traceId }));
   }
 
   const seriesId = randomUUID();
@@ -179,7 +182,7 @@ export async function save(actor, input, { req, traceId } = {}) {
     const results = [];
     for (const date of dates) {
       try {
-        results.push(await saveOne(tx, actor, { ...input, activityDate: date, seriesId }, { traceId }));
+        results.push(await saveWithFill(tx, actor, { ...input, activityDate: date, seriesId }, { traceId }));
       } catch (err) {
         if (err instanceof AppError) err.message = `${fmtDate(date)}: ${err.message}`;
         throw err;
@@ -191,11 +194,90 @@ export async function save(actor, input, { req, traceId } = {}) {
       seriesId,
       count: results.length,
       created: results.filter((r) => r.data).length,
+      filled: results.flatMap((r) => r.filled ?? []),
       exceptions: pending.flatMap((r) => r.exceptions),
       warnings: results.flatMap((r) => r.warnings ?? []),
       data: results[0].data,
     };
   });
+}
+
+const minutes = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+const clock = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+/** פער קצר מזה אינו פעילות — הוא הפסקה או מעבר */
+const MIN_GAP = 15;
+
+/**
+ * החלקים הפנויים ביום: טווח היום פחות מה שכבר תפוס.
+ * יום 08:00–16:00 עם הדרכה ב-10:00–14:00 ← 08:00–10:00 ו-14:00–16:00.
+ */
+export function freeGaps(from, to, busy) {
+  const end = minutes(to);
+  let cursor = minutes(from);
+  const gaps = [];
+  for (const b of [...busy].sort((x, y) => x.start - y.start)) {
+    if (b.start - cursor >= MIN_GAP) gaps.push({ start: clock(cursor), end: clock(Math.min(b.start, end)) });
+    cursor = Math.max(cursor, b.end);
+    if (cursor >= end) break;
+  }
+  if (end - cursor >= MIN_GAP) gaps.push({ start: clock(cursor), end: clock(end) });
+  return gaps.filter((g) => g.start < g.end);
+}
+
+/** שמירת הפעילות, ואז השלמת שאר היום בפעילות משלימה — רק בשעות הפנויות */
+async function saveWithFill(tx, actor, input, opts) {
+  const { fillDay, ...main } = input;
+  const out = await saveOne(tx, actor, { ...main, dayRole: main.dayRole ?? 'primary' }, opts);
+  if (!fillDay || !out.data) return out;
+
+  const { from, to, ...fill } = fillDay;
+  const participants = await tx.query(
+    'select user_id from activity_participants where activity_id = $1', [out.data.id],
+  );
+  const ids = participants.map((p) => p.user_id);
+  const dayStart = toInstants(input.activityDate, '00:00', '23:59');
+
+  // מה שכבר תפוס אצל מישהו מהמשתתפים: פעילויות אחרות ומשמרות שפורסמו
+  const taken = await tx.query(
+    `select a.starts_at, a.ends_at from activities a
+       join activity_participants ap on ap.activity_id = a.id
+      where ap.user_id = any($1::uuid[]) and a.deleted_at is null
+        and a.status in ('scheduled', 'completed', 'pending_approval')
+        and a.starts_at < $3 and a.ends_at > $2
+     union
+     select ra.starts_at, ra.ends_at from roster_assignments ra
+       join roster_versions v on v.id = ra.version_id
+      where ra.user_id = any($1::uuid[]) and ra.deleted_at is null
+        and v.status = 'published' and v.deleted_at is null
+        and ra.starts_at < $3 and ra.ends_at > $2`,
+    [ids, dayStart.startsAt, dayStart.endsAt],
+  );
+  const base = dayStart.startsAt.getTime();
+  const busy = taken.map((t) => ({
+    start: Math.max(0, Math.round((new Date(t.starts_at) - base) / 60000)),
+    end: Math.min(24 * 60, Math.round((new Date(t.ends_at) - base) / 60000)),
+  }));
+
+  const filled = [];
+  for (const gap of freeGaps(from, to, busy)) {
+    const extra = await saveOne(tx, actor, {
+      siteId: input.siteId,
+      audience: 'users',
+      targetIds: ids,
+      visibility: input.visibility,
+      ownerUserId: input.ownerUserId,
+      domainId: input.domainId,
+      subCategoryId: input.subCategoryId,
+      activityDate: input.activityDate,
+      ...fill,
+      startTime: gap.start,
+      endTime: gap.end,
+      dayRole: 'complementary',
+      parentActivityId: out.data.id,
+    }, { traceId: opts.traceId });
+    if (extra.data) filled.push({ id: extra.data.id, date: input.activityDate, startTime: gap.start, endTime: gap.end });
+  }
+  return { ...out, filled };
 }
 
 const fmtDate = (d) => d.split('-').reverse().slice(0, 2).join('.');
@@ -235,21 +317,23 @@ async function saveOne(tx, actor, input, { req, traceId } = {}) {
     throw new AppError('E_VALIDATION', 'קהל היעד שנבחר אינו כולל אף משתתף');
   }
 
+  const ctx = {
+    trigger: input.id ? 'change' : 'assign',
+    subjectType: 'activity',
+    subjectId: input.id ?? null,
+    siteId: input.siteId,
+    domainId: input.domainId ?? null,
+    startsAt,
+    endsAt,
+    localDate: input.activityDate,
+    excludeId: input.id ?? null,
+    timeZone: site.timezone,
+  };
+  const target = await strictestParticipant(tx, ctx, audience.map((a) => a.id));
+
   return evaluateAndExecute(
     tx,
-    {
-      trigger: input.id ? 'change' : 'assign',
-      subjectType: 'activity',
-      subjectId: input.id ?? null,
-      targetUserId: audience[0].id,
-      siteId: input.siteId,
-      domainId: input.domainId ?? null,
-      startsAt,
-      endsAt,
-      localDate: input.activityDate,
-      excludeId: input.id ?? null,
-      timeZone: site.timezone,
-    },
+    { ...ctx, targetUserId: target },
     {
       meta: { actorId: actor.userId, traceId },
       summary: `פעילות "${input.title ?? ''}" ב-${input.activityDate}`,
@@ -261,6 +345,48 @@ async function saveOne(tx, actor, input, { req, traceId } = {}) {
   );
 }
 
+/**
+ * המשתתף שאצלו התוצאה המחמירה ביותר — עליו נרשמת ההערכה והחריגה.
+ *
+ * נבדקים מי שיש לו משהו באותם ימים, ועוד אחד שמייצג את השאר: בלי עומס
+ * סמוך אין מה שיתנגש. חסימה של כמה אנשים מוחזרת עם השמות שלהם.
+ */
+async function strictestParticipant(tx, ctx, ids) {
+  if (ids.length === 1) return ids[0];
+  const nearby = await tx.query(
+    `select distinct u.id from unnest($1::uuid[]) u(id)
+      where exists (select 1 from activity_participants ap join activities a on a.id = ap.activity_id
+                     where ap.user_id = u.id and a.deleted_at is null and a.id <> coalesce($4, '00000000-0000-0000-0000-000000000000'::uuid)
+                       and a.status in ('scheduled', 'pending_approval', 'completed')
+                       and a.starts_at < $3::timestamptz + interval '1 day' and a.ends_at > $2::timestamptz - interval '1 day')
+         or exists (select 1 from roster_assignments ra join roster_versions v on v.id = ra.version_id
+                     where ra.user_id = u.id and ra.deleted_at is null and v.status = 'published' and v.deleted_at is null
+                       and ra.starts_at < $3::timestamptz + interval '1 day' and ra.ends_at > $2::timestamptz - interval '1 day')
+         or exists (select 1 from constraint_requests cr
+                     where cr.user_id = u.id and cr.deleted_at is null and cr.status in ('submitted', 'approved')
+                       and cr.starts_at < $3::timestamptz and cr.ends_at > $2::timestamptz)`,
+    [ids, ctx.startsAt, ctx.endsAt, ctx.excludeId],
+  );
+  const rank = { ok: 0, warning: 1, approval_required: 2, blocked: 3 };
+  let worst = { id: ids[0], score: -1 };
+  const blocked = [];
+  for (const id of new Set([...nearby.map((r) => r.id), ids[0]])) {
+    const result = await evaluate(tx, { ...ctx, targetUserId: id });
+    const score = rank[result.outcome] ?? 0;
+    if (score > worst.score) worst = { id, score };
+    if (score === 3) blocked.push({ id, message: result.failed.find((f) => f.severity === 'blocking')?.message });
+  }
+  if (blocked.length) {
+    const names = await tx.query(
+      'select full_name from profiles where id = any($1::uuid[]) order by full_name', [blocked.map((b) => b.id)],
+    );
+    throw new AppError('E_RULE_BLOCKED', `${names.map((n) => n.full_name).join(', ')}: ${blocked[0].message ?? 'הפעילות נחסמה'}`, {
+      details: { userIds: blocked.map((b) => b.id) },
+    });
+  }
+  return worst.id;
+}
+
 registerAction('activities.save', async (tx, payload, meta) => {
   const values = [
     payload.siteId, payload.locationId ?? null, payload.activityTypeId,
@@ -270,6 +396,7 @@ registerAction('activities.save', async (tx, payload, meta) => {
     payload.audience, payload.visibility ?? 'participants',
     payload.ownerId, payload.domainId ?? null, payload.subCategoryId ?? null,
     payload.notes ?? null, meta?.evaluationId ?? null,
+    payload.locationText?.trim() || null, payload.dayRole ?? 'primary',
   ];
 
   const [activity] = payload.id
@@ -279,8 +406,9 @@ registerAction('activities.save', async (tx, payload, meta) => {
            activity_date=$6, start_time=$7, end_time=$8, starts_at=$9, ends_at=$10,
            audience=$11::audience_type, visibility=$12::visibility_type,
            owner_user_id=$13, domain_id=$14, sub_category_id=$15, notes=$16,
-           rule_evaluation_id=coalesce($17, rule_evaluation_id)
-         where id=$18 returning *`,
+           rule_evaluation_id=coalesce($17, rule_evaluation_id),
+           location_text=$18, day_role=$19
+         where id=$20 returning *`,
         [...values, payload.id],
       )
     : await tx.query(
@@ -288,11 +416,11 @@ registerAction('activities.save', async (tx, payload, meta) => {
            (site_id, location_id, activity_type_id, title, description,
             activity_date, start_time, end_time, starts_at, ends_at,
             audience, visibility, owner_user_id, domain_id, sub_category_id,
-            notes, rule_evaluation_id, series_id)
+            notes, rule_evaluation_id, location_text, day_role, series_id, parent_activity_id)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::audience_type,$12::visibility_type,
-                 $13,$14,$15,$16,$17,$18)
+                 $13,$14,$15,$16,$17,$18,$19,$20,$21)
          returning *`,
-        [...values, payload.seriesId ?? null],
+        [...values, payload.seriesId ?? null, payload.parentActivityId ?? null],
       );
 
   // קהל היעד והמשתתפים נשמרים מחדש בכל שמירה
@@ -325,7 +453,8 @@ registerAction('activities.save', async (tx, payload, meta) => {
     );
   }
 
-  if (activity.visibility === 'participants' && activity.status === 'scheduled') {
+  // השלמת יום נוצרת יחד עם הפעילות המרכזית, שכבר שלחה התראה
+  if (!payload.parentActivityId && activity.visibility === 'participants' && activity.status === 'scheduled') {
     await notify(tx, {
       typeCode: 'activity_changed',
       recipientIds: [...(payload.participantIds ?? []), activity.owner_user_id],
@@ -391,6 +520,7 @@ export async function setAttendance(actor, id, entries) {
  * עם series — כל הימים בסדרה שעוד לא הושלמו נמחקים יחד.
  */
 export async function remove(actor, id, { series = false } = {}) {
+  // המשלימות של פעילות מרכזית נמחקות יחד איתה — בלעדיה אין להן סיבה
   return withTransaction({ actorId: actor.userId }, async (tx) => {
     const [target] = await tx.query(
       'select id, series_id from activities where id = $1 and deleted_at is null',
@@ -412,6 +542,13 @@ export async function remove(actor, id, { series = false } = {}) {
           [id, actor.userId],
         );
 
+    const extras = await tx.query(
+      `update activities set deleted_at = now(), deleted_by = $2, status = 'cancelled'
+        where parent_activity_id = any($1::uuid[]) and deleted_at is null and status <> 'completed'
+        returning id`,
+      [rows.map((r) => r.id), actor.userId],
+    );
+
     const participants = await tx.query(
       'select distinct user_id from activity_participants where activity_id = any($1::uuid[])',
       [rows.map((r) => r.id)],
@@ -425,7 +562,7 @@ export async function remove(actor, id, { series = false } = {}) {
       entityId: id,
     });
 
-    return { removed: id, count: rows.length };
+    return { removed: id, count: rows.length, extras: extras.length };
   });
 }
 
@@ -461,6 +598,7 @@ export async function board({ siteId, weekStart: week, from, to: until }) {
           and sa.span && daterange($2::date, $3::date, '[]')
           and p.status = 'active' and p.deleted_at is null
           and p.base_role in ('implementer', 'lead')
+          and (p.left_on is null or p.left_on >= $2::date)
         order by p.full_name`,
       [siteId, weekStart, to],
     ),

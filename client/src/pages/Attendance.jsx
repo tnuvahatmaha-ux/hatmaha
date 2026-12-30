@@ -1,9 +1,11 @@
 import { useState } from 'react';
+import { ChevronLeft, ChevronRight, Clock, Download } from 'lucide-react';
 import { useApi } from '../lib/useApi.js';
 import { download } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
 import { usePermissions } from '../context/PermissionsContext.jsx';
-import { ViewHead } from '../components/layout/AppLayout.jsx';
+import { ViewHead, Person } from '../components/layout/AppLayout.jsx';
+import { RetroDialog } from '../components/AttendanceCard.jsx';
 import { Panel, StateView, Tag, Segmented, WeekNav } from '../components/ui/index.jsx';
 import { fmtDate, fmtTime, dayName, today, addDays } from '../lib/format.js';
 
@@ -61,8 +63,10 @@ function StatusTag({ row }) {
  * את הדוח של עצמו; מדריך — של הצוות שלו; מנהל ההטמעה — של כולם.
  */
 export default function Attendance() {
-  const { role, profile } = usePermissions();
-  const self = role === 'implementer' || role === 'lead';
+  const { profile, role, can, reachesOthers } = usePermissions();
+  const self = !reachesOthers('attendance', 'view');
+  const [retro, setRetro] = useState(false);
+  const [stamp, setStamp] = useState(0);
   const [tab, setTab] = useState(self ? 'monthly' : 'daily');
   const [userId, setUserId] = useState(null);
 
@@ -70,7 +74,7 @@ export default function Attendance() {
 
   const tabs = [
     { value: 'daily', label: 'יומי' },
-    { value: 'monthly', label: self ? 'חודשי — הדוח שלי' : 'חודשי לעובד' },
+    { value: 'monthly', label: self ? 'חודשי' : 'חודשי לעובד' },
     ...(self ? [] : [{ value: 'summary', label: 'סיכום חודשי' }]),
   ];
 
@@ -78,11 +82,16 @@ export default function Attendance() {
     <>
       <ViewHead
         title="נוכחות"
-        subtitle="הלו״ז מול שעות ההגעה והיציאה, וסיכום השעות החודשי"
-        actions={<Segmented label="דוח" value={tab} onChange={setTab} options={tabs} />}
+        actions={<>
+          <Segmented label="דוח" value={tab} onChange={setTab} options={tabs} />
+          {['implementer', 'lead'].includes(role) && can('attendance', 'create') && (
+            <button type="button" className="btn btn-primary" onClick={() => setRetro(true)}><Clock /> דיווח שעות שחסר</button>
+          )}
+        </>}
       />
-      {tab === 'daily' && <Daily self={self} onPerson={openPerson} />}
-      {tab === 'monthly' && <Monthly self={self} userId={self ? profile?.id : userId} onUser={setUserId} />}
+      {retro && <RetroDialog onClose={() => setRetro(false)} onSaved={() => { setRetro(false); setStamp((n) => n + 1); }} />}
+      {tab === 'daily' && <Daily key={`d${stamp}`} self={self} onPerson={openPerson} />}
+      {tab === 'monthly' && <Monthly key={`m${stamp}`} self={self} userId={self ? profile?.id : userId} onUser={setUserId} />}
       {tab === 'summary' && <Summary onPerson={openPerson} />}
     </>
   );
@@ -117,12 +126,12 @@ function Daily({ self, onPerson }) {
         <input type="date" value={date} onChange={(e) => e.target.value && setDate(e.target.value)} aria-label="תאריך" style={{ width: 'auto' }} />
         <button type="button" className="btn btn-sm"
           onClick={() => download('/api/attendance/report/daily/export.csv', params, `נוכחות-${date}.csv`).catch(toast.error)}>
-          ייצוא לאקסל
+          <Download /> ייצוא
         </button>
       </>}
       flush
     >
-      <StateView loading={report.loading} error={report.error} onRetry={report.reload}
+      <StateView loading={report.first} error={report.error} onRetry={report.reload}
         empty={!report.loading && rows.length === 0}
         emptyProps={{ icon: '🕐', title: 'אין ביום הזה שיבוצים או דיווחי נוכחות' }}>
         {!self && rows.length > 0 && (
@@ -139,7 +148,7 @@ function Daily({ self, onPerson }) {
               {rows.map((r) => (
                 <tr key={r.user_id}>
                   <td data-label="שם">
-                    {self ? <span className="bold">{r.full_name}</span> : (
+                    {self ? <Person name={r.full_name} size={28} /> : (
                       <button type="button" className="link bold" onClick={() => onPerson(r.user_id)}>{r.full_name}</button>
                     )}
                     {r.sites && <div className="tiny muted">{r.sites}</div>}
@@ -167,8 +176,8 @@ function Daily({ self, onPerson }) {
 function Monthly({ self, userId, onUser }) {
   const toast = useToast();
   const [anchor, setAnchor] = useState(today());
-  const users = useApi(self ? null : '/api/users', { status: 'active', limit: 500 });
-  const people = (users.data?.users ?? []).filter((u) => u.base_role !== 'manager');
+  const users = useApi(self ? null : '/api/attendance/people');
+  const people = users.data?.people ?? [];
   const chosen = userId ?? (self ? null : people[0]?.id);
   const range = monthRange(anchor);
   const params = { ...range, userId: chosen };
@@ -184,18 +193,18 @@ function Monthly({ self, userId, onUser }) {
           </select>
         )}
         <div className="row" style={{ gap: 4 }}>
-          <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, -1))} aria-label="חודש קודם">›</button>
+          <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, -1))} aria-label="חודש קודם"><ChevronRight /></button>
           <span className="bold small nowrap">{monthLabel(anchor)}</span>
-          <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, 1))} aria-label="חודש הבא">‹</button>
+          <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, 1))} aria-label="חודש הבא"><ChevronLeft /></button>
         </div>
         <button type="button" className="btn btn-sm row-end" disabled={!chosen}
           onClick={() => download('/api/attendance/report/monthly/export.csv', params,
             `נוכחות-${r?.person?.full_name ?? ''}-${range.from.slice(0, 7)}.csv`).catch(toast.error)}>
-          {self ? 'ייצוא הדוח שלי לאקסל' : 'ייצוא לאקסל'}
+          <Download /> ייצוא
         </button>
       </div>
 
-      <StateView loading={report.loading || users.loading} error={report.error ?? users.error} onRetry={report.reload}
+      <StateView loading={report.first || users.first} error={report.error ?? users.error} onRetry={report.reload}
         empty={!chosen && !users.loading} emptyProps={{ icon: '👤', title: 'אין עובדים להצגה' }}>
         {r && (
           <>
@@ -267,18 +276,18 @@ function Summary({ onPerson }) {
       actions={<>
         <SiteSelect value={siteId} onChange={setSiteId} />
         <div className="row" style={{ gap: 4 }}>
-          <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, -1))} aria-label="חודש קודם">›</button>
+          <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, -1))} aria-label="חודש קודם"><ChevronRight /></button>
           <span className="bold small nowrap">{monthLabel(anchor)}</span>
-          <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, 1))} aria-label="חודש הבא">‹</button>
+          <button type="button" className="btn btn-sm" onClick={() => setAnchor(shiftMonth(anchor, 1))} aria-label="חודש הבא"><ChevronLeft /></button>
         </div>
         <button type="button" className="btn btn-sm"
           onClick={() => download('/api/attendance/report/summary/export.csv', params, `נוכחות-סיכום-${params.from.slice(0, 7)}.csv`).catch(toast.error)}>
-          ייצוא לאקסל
+          <Download /> ייצוא
         </button>
       </>}
       flush
     >
-      <StateView loading={report.loading} error={report.error} onRetry={report.reload}
+      <StateView loading={report.first} error={report.error} onRetry={report.reload}
         empty={!report.loading && people.length === 0} emptyProps={{ icon: '📊', title: 'אין נתונים בחודש הזה' }}>
         <div className="table-wrap">
           <table className="table table-cards">

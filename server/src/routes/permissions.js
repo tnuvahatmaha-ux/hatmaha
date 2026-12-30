@@ -5,7 +5,7 @@ import { requirePermission, requireManager } from '../middleware/requirePermissi
 import { validate } from '../middleware/validate.js';
 import { withIdempotency } from '../lib/idempotency.js';
 import * as svc from '../services/permissions.service.js';
-import { grantBody, previewBody, revokeBody, uuid } from '../schemas/permissions.schema.js';
+import { grantBody, previewBody, revokeBody, tabLevelsBody, uuid } from '../schemas/permissions.schema.js';
 import { query } from '../lib/db.js';
 
 export const permissionsRouter = Router();
@@ -71,6 +71,22 @@ permissionsRouter.get(
   async (req, res) => res.json(await svc.effectiveFor(req.params.userId)),
 );
 
+/** רמה לכל לשונית: ללא גישה / צפייה / עריכה / ניהול */
+permissionsRouter.get(
+  '/users/:userId/tabs',
+  requirePermission('permissions', 'view'),
+  validate({ params: z.object({ userId: uuid }) }),
+  async (req, res) => res.json(await svc.tabsFor(req.params.userId)),
+);
+
+permissionsRouter.put(
+  '/users/:userId/tabs',
+  requirePermission('permissions', 'manage'),
+  validate({ params: z.object({ userId: uuid }), body: tabLevelsBody }),
+  async (req, res) =>
+    res.json(await svc.setTabs(req.user, req.params.userId, { ...req.body, traceId: req.traceId })),
+);
+
 /** פעולות על הרשאות ביומן הביקורת — מי שינה למי מה, ומתי */
 permissionsRouter.get(
   '/audit',
@@ -88,7 +104,7 @@ permissionsRouter.get(
               actor.full_name as actor_name
          from audit_log a
          left join profiles actor on actor.id = a.actor_user_id
-        where a.entity_type in ('permission_grants', 'role_permissions')
+        where a.entity_type in ('permission_grants', 'role_permissions', 'user_tab_permissions')
           and ($1::uuid is null or (a.after_data ->> 'user_id')::uuid = $1
                                 or (a.before_data ->> 'user_id')::uuid = $1)
         order by a.occurred_at desc

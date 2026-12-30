@@ -21,6 +21,7 @@ export const RESOURCES = [
   'users', 'implementers', 'mentors', 'sites', 'domains', 'activities',
   'availability', 'requests', 'rules', 'roster', 'teamSchedule', 'materials',
   'updates', 'chat', 'reports', 'audit', 'permissions', 'settings', 'skills',
+  'dashboard', 'attendance', 'training',
 ];
 
 /** סיבות סירוב — מוחזרות ללקוח כדי שמסך "אין הרשאה" יוכל להסביר */
@@ -61,7 +62,10 @@ export function scopeMatches(entry, principal, ctx) {
     }
 
     case 'site': {
-      if (!ctx.siteId) return false;
+      // הרשאה לאתר שהוענקה במפורש תופסת גם כשהשאלה היא על אדם ששייך לאתר
+      if (!ctx.siteId) {
+        return !!entry.scope_id && entry.source !== 'role' && (ctx.siteIds ?? []).includes(entry.scope_id);
+      }
       // scope_id מפורש בהרשאה פרטנית מצמצם לאתר אחד;
       // בהיעדרו, ה-Scope הוא האתרים של המשתמש ואלה שהוא אחראי עליהם כמדריך
       return entry.scope_id ? ctx.siteId === entry.scope_id : scopes.siteIds.includes(ctx.siteId);
@@ -215,7 +219,7 @@ function buildMatrix(principal) {
         blocked: globalDeny,
         scopes,
         summary: globalDeny ? 'חסום' : scopes.join(', '),
-        fromGrant: allows.some((e) => e.source === 'grant'),
+        fromGrant: allows.some((e) => e.source === 'grant' || e.source === 'tab'),
         expiresAt: expiries[0] ?? null,
         changed: false,
       };

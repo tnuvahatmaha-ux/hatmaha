@@ -72,7 +72,7 @@ function CatalogPanel({ kind, label, hint }) {
       </form>
 
       <StateView
-        loading={items.loading}
+        loading={items.first}
         error={items.error}
         onRetry={items.reload}
         empty={!items.loading && (items.data?.items ?? []).length === 0}
@@ -130,11 +130,11 @@ function ApprovalRulesPanel() {
   return (
     <Panel
       title="כללי אישור אילוצים"
-      subtitle="לכל סוג בקשה — אישור אוטומטי בהגשה, או העברה להחלטת מנהל. הכלל חל על כל האתרים."
+      subtitle="לכל סוג בקשה, אישור אוטומטי בהגשה, או העברה להחלטת מנהל. הכלל חל על כל האתרים."
       flush
     >
       <StateView
-        loading={rules.loading}
+        loading={rules.first}
         error={rules.error}
         onRetry={rules.reload}
         empty={!rules.loading && (rules.data?.rules ?? []).length === 0}

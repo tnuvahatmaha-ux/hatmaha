@@ -61,7 +61,7 @@ export default function Profile() {
 
   return (
     <>
-      <ViewHead title="הפרופיל שלי" subtitle="פרטים אישיים, שיוכים והעדפות התראה" />
+      <ViewHead title="הפרופיל שלי" />
 
       <div className="row" style={{ alignItems: 'flex-start', gap: 'var(--space-4)' }}>
         <div style={{ flex: '1 1 340px', minWidth: 0 }}>
@@ -147,12 +147,12 @@ export default function Profile() {
             </dl>
           </Panel>
 
-          <Panel title="התראות לטלפון" subtitle="הודעות, שינויים בלו״ז והחלטות — ישר לטלפון">
+          <Panel title="התראות לטלפון" subtitle="הודעות, שינויים בלו״ז והחלטות, ישר לטלפון">
             <PushToggle />
           </Panel>
 
           <Panel title="התראות" subtitle="איפה לקבל כל סוג התראה" flush>
-            <StateView loading={prefs.loading} error={prefs.error} onRetry={prefs.reload}>
+            <StateView loading={prefs.first} error={prefs.error} onRetry={prefs.reload}>
               <div className="table-wrap">
                 <table className="table">
                   <thead>

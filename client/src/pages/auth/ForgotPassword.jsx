@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
-import { Field, Notice } from '../../components/ui/index.jsx';
+import { Field, Notice, GlyphIcon } from '../../components/ui/index.jsx';
 import { BrandMark } from '../../components/layout/Brand.jsx';
 
 export default function ForgotPassword() {
@@ -38,7 +38,7 @@ export default function ForgotPassword() {
 
         {sent ? (
           <div className="state">
-            <div className="state-icon" aria-hidden="true">📧</div>
+            <div className="state-icon" aria-hidden="true"><GlyphIcon value="📧" size={40} /></div>
             <div className="state-title">הקישור נשלח</div>
             <div className="state-text">
               אם הכתובת {email} רשומה במערכת, יישלח אליה קישור לאיפוס הסיסמה.

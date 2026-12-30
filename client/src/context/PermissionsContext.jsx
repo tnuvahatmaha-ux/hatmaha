@@ -19,6 +19,7 @@ export function PermissionsProvider({ children }) {
     error: null,
     me: null,
     capabilities: {},
+    reach: {},
   });
 
   const load = useCallback(async () => {
@@ -28,18 +29,18 @@ export function PermissionsProvider({ children }) {
         get('/api/auth/me'),
         get('/api/auth/effective-permissions'),
       ]);
-      setState({ loading: false, error: null, me, capabilities: perms.capabilities ?? {} });
+      setState({ loading: false, error: null, me, capabilities: perms.capabilities ?? {}, reach: perms.reach ?? {} });
       // המכשיר הזה כבר אישר התראות? מוודאים שהמנוי רשום על המשתמש הנוכחי
       syncPush().catch(() => {});
     } catch (error) {
-      setState({ loading: false, error, me: null, capabilities: {} });
+      setState({ loading: false, error, me: null, capabilities: {}, reach: {} });
     }
   }, []);
 
   useEffect(() => {
     if (authLoading) return;
     if (!isAuthenticated) {
-      setState({ loading: false, error: null, me: null, capabilities: {} });
+      setState({ loading: false, error: null, me: null, capabilities: {}, reach: {} });
       return;
     }
     load();
@@ -60,6 +61,19 @@ export function PermissionsProvider({ children }) {
     [state.capabilities],
   );
 
+  /**
+   * עד לאן ההרשאה מגיעה: all — כל המערכת, sites — אתרים שהוענקו, team — הצוות
+   * שלי, own — רק אני. "רחבה" היא מה שפותח מסך ניהול.
+   */
+  const reachOf = useCallback(
+    (resource, action = 'view') => (can(resource, action)
+      ? state.reach[resource]?.[action] ?? state.reach[resource]?.manage ?? 'own'
+      : null),
+    [can, state.reach],
+  );
+  const isWide = useCallback((resource, action) => ['all', 'sites'].includes(reachOf(resource, action)), [reachOf]);
+  const reachesOthers = useCallback((resource, action) => ![null, 'own'].includes(reachOf(resource, action)), [reachOf]);
+
   const value = useMemo(
     () => ({
       ...state,
@@ -73,10 +87,12 @@ export function PermissionsProvider({ children }) {
       submitsAvailability: state.me?.submitsAvailability ?? true,
       missingMigrations: state.me?.missingMigrations ?? [],
       can,
+      isWide,
+      reachesOthers,
       refresh,
       reload: load,
     }),
-    [state, can, refresh, load],
+    [state, can, isWide, reachesOthers, refresh, load],
   );
 
   return <PermissionsContext.Provider value={value}>{children}</PermissionsContext.Provider>;

@@ -131,6 +131,24 @@ usersRouter.post(
   async (req, res) => res.json({ user: await svc.deactivate(req.user, req.params.id) }),
 );
 
+/** סיום עבודה: תאריך וסיבה. ההיסטוריה נשמרת, ואפשר להחזיר. */
+usersRouter.post(
+  '/:id/leave',
+  requirePermission('users', 'delete', userScope),
+  validate({
+    params: idParam,
+    body: z.object({ date: dateStr, reason: z.string().trim().max(500).nullish() }),
+  }),
+  async (req, res) => res.json(await svc.leave(req.user, req.params.id, req.body)),
+);
+
+usersRouter.post(
+  '/:id/restore',
+  requirePermission('users', 'delete', userScope),
+  validate({ params: idParam }),
+  async (req, res) => res.json(await svc.restore(req.user, req.params.id)),
+);
+
 /* ── קליטה: הזמנה במקום יצירת משתמש ── */
 
 usersRouter.get(

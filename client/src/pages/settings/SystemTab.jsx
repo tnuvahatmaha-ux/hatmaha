@@ -52,7 +52,7 @@ export default function SystemTab() {
   };
 
   return (
-    <StateView loading={settings.loading} error={settings.error} onRetry={settings.reload}>
+    <StateView loading={settings.first} error={settings.error} onRetry={settings.reload}>
       <Panel
         title="מזעור מידע בלו״ז הצוותי"
         subtitle="אילו שדות נחשפים כשמטמיע אחד רואה את הלו״ז של הצוות"

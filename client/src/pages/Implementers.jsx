@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
+import { KeyRound, Plus, UserMinus, UserPlus } from 'lucide-react';
 import { useApi, useAction } from '../lib/useApi.js';
 import { get, post, patch, put, newIdempotencyKey } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
-import { ViewHead, Avatar } from '../components/layout/AppLayout.jsx';
+import { LeaveDialog } from '../components/LeaveDialogs.jsx';
+import { ViewHead, Avatar, Person } from '../components/layout/AppLayout.jsx';
 import { Link } from 'react-router-dom';
 import {
   Panel, StateView, Tag, Notice, Field, Modal, ChipPicker, Empty, Segmented, ConfirmDialog,
@@ -22,6 +24,7 @@ const ROLE_TABS = [
 /** ניהול האנשים במערכת — מטמיעים, מדריכים ומנהלים — ואשף הקליטה של §5.1. */
 export default function Implementers() {
   const toast = useToast();
+  const { can } = usePermissions();
   const [tab, setTab] = useState('trainees');
   const [filters, setFilters] = useState({ q: '', siteId: '', domainId: '', status: 'active' });
   const [onboarding, setOnboarding] = useState(false);
@@ -40,23 +43,20 @@ export default function Implementers() {
     <>
       <ViewHead
         title="אנשים"
-        subtitle="קליטה, תפקידים, שיוך מקצועי, שיוך לאתר ולמדריך"
-        actions={
+        actions={can('users', 'create') &&
           <button type="button" className="btn btn-primary" onClick={() => setOnboarding(true)}>
-            + קליטה חדשה
+            <UserPlus /> קליטה חדשה
           </button>
         }
       />
 
       {(unassigned.data?.implementers ?? []).length > 0 && (
         <Notice tone="warn" icon="⚠" title={`${unassigned.data.implementers.length} מטמיעים ללא שיוך מלא`}>
-          <span className="small">
-            בלי אתר, תחום ומדריך ראשי אי אפשר לשבץ אותם ואי אפשר שיגישו זמינות.
-          </span>
+בלי אתר, תחום ומדריך ראשי אי אפשר לשבץ אותם, והם לא יכולים להגיש זמינות.
         </Notice>
       )}
 
-      <div className="row" style={{ marginBlockEnd: 'var(--space-4)' }}>
+      <div className="toolbar">
         <Segmented
           label="סינון לפי תפקיד"
           value={tab}
@@ -66,17 +66,12 @@ export default function Implementers() {
             label: users.data ? `${t.label} (${countFor(t.roles)})` : t.label,
           }))}
         />
-      </div>
-
-      <Panel flush>
-        <div className="panel-body row">
           <input
-            type="text"
+            type="search"
             value={filters.q}
             onChange={(e) => setFilters({ ...filters, q: e.target.value })}
             placeholder="חיפוש לפי שם, דוא״ל או טלפון"
             aria-label="חיפוש"
-            style={{ maxWidth: 260 }}
           />
           <select
             value={filters.siteId}
@@ -106,13 +101,13 @@ export default function Implementers() {
             <option value="active">פעילים</option>
             <option value="invited">הוזמנו</option>
             <option value="suspended">מושבתים</option>
+            <option value="archived">סיימו לעבוד</option>
           </select>
-        </div>
-      </Panel>
+      </div>
 
       <Panel title={`${people.length} ${ROLE_TABS.find((t) => t.value === tab).label}`} flush>
         <StateView
-          loading={users.loading}
+          loading={users.first}
           error={users.error}
           onRetry={users.reload}
           empty={!users.loading && people.length === 0}
@@ -139,17 +134,10 @@ export default function Implementers() {
                 {people.map((person) => {
                   const primaryMentor = person.mentors.find((m) => m.isPrimary);
                   const trainee = ['implementer', 'lead'].includes(person.base_role);
-                  const missing = trainee && (!person.sites.length || !person.domains.length || !primaryMentor);
 
                   return (
                     <tr key={person.id}>
-                      <td data-label="שם" className="bold">
-                        <span className="row" style={{ flexWrap: 'nowrap' }}>
-                          <Avatar name={person.full_name} size={28} />
-                          {person.full_name}
-                          {missing && <Tag tone="warn">שיוך חסר</Tag>}
-                        </span>
-                      </td>
+                      <td data-label="שם"><Person name={person.full_name} sub={person.phone ?? person.email} /></td>
                       <td data-label="תפקיד">{ROLE_NAMES[person.base_role]}</td>
                       <td data-label="אתר">{person.sites.map((s) => s.name).join(', ') || (trainee ? <Missing /> : '—')}</td>
                       <td data-label="תחום">{person.domains.map((d) => d.name).join(', ') || (trainee ? <Missing /> : '—')}</td>
@@ -162,7 +150,11 @@ export default function Implementers() {
                         )}
                       </td>
                       <td data-label="סטטוס">
-                        <Tag tone={statusTone(person.status)}>{STATUS_NAMES[person.status]}</Tag>
+                        {person.status === 'archived'
+                          ? <Tag>סיים/ה {person.left_on ? fmtDateFull(person.left_on) : ''}</Tag>
+                          : person.left_on
+                            ? <Tag tone="warn">עד {fmtDateFull(person.left_on)}</Tag>
+                            : <Tag tone={statusTone(person.status)}>{STATUS_NAMES[person.status]}</Tag>}
                       </td>
                       <td>
                         <button type="button" className="btn btn-sm" onClick={() => setSelected(person)}>
@@ -185,7 +177,7 @@ export default function Implementers() {
             setOnboarding(false);
             users.reload();
             unassigned.reload();
-            toast.success('ההזמנה נשלחה — הפרופיל ייווצר ברגע שהמוזמן יירשם');
+            toast.success('ההזמנה נשלחה. הפרופיל ייווצר כשהמוזמן יירשם');
           }}
         />
       )}
@@ -288,7 +280,7 @@ function OnboardingWizard({ onClose, onDone }) {
 
   return (
     <Modal
-      title={`קליטת מטמיע — ${STEPS[step]}`}
+      title={`קליטת מטמיע: ${STEPS[step]}`}
       onClose={onClose}
       width={640}
       footer={
@@ -515,7 +507,7 @@ function RoleSection({ person, onChanged }) {
       {confirming && (
         <ConfirmDialog
           title={`להפוך את ${person.full_name} ל${ROLE_NAMES[role]}?`}
-          message={ROLE_EFFECTS[role]}
+          message={<>{ROLE_EFFECTS[role]}<br /><strong>רמות גישה אישיות שהוגדרו לאדם יתאפסו,</strong> וההרשאות יהיו אלה של התפקיד החדש.</>}
           confirmLabel="שינוי תפקיד"
           tone="primary"
           busy={change.busy}
@@ -550,10 +542,10 @@ function MentorResponsibilities({ person }) {
         <h3>תחומי אחריות</h3>
         {mentor && <Tag>{mentor.implementer_count} מטמיעים בצוות</Tag>}
         <button type="button" className="btn btn-sm row-end" onClick={() => setAdding(true)}>
-          + תחום אחריות
+          <Plus /> תחום אחריות
         </button>
       </div>
-      <StateView loading={mentors.loading} error={mentors.error} onRetry={mentors.reload}>
+      <StateView loading={mentors.first} error={mentors.error} onRetry={mentors.reload}>
         {current.length === 0 ? (
           <Notice tone="warn" icon="⚠">
             עדיין אין תחומי אחריות. בלי תחום אחריות אי אפשר לשייך למדריך מטמיעים.
@@ -587,7 +579,8 @@ function MentorResponsibilities({ person }) {
 
 function PersonDialog({ person: initial, onClose, onChanged }) {
   const toast = useToast();
-  const { role: myRole } = usePermissions();
+  const { role: myRole, can } = usePermissions();
+  const [leaving, setLeaving] = useState(false);
   const [person, setPerson] = useState(initial);
   const domains = useApi('/api/settings/domains');
   const sites = useApi('/api/sites');
@@ -663,6 +656,16 @@ function PersonDialog({ person: initial, onClose, onChanged }) {
     { onError: (err) => toast.error(err) },
   );
 
+  const restore = useAction(
+    async () => {
+      await post(`/api/users/${person.id}/restore`, {});
+      toast.success(`${person.full_name} חזר/ה לרשימת הפעילים`);
+      detail.reload();
+      onChanged();
+    },
+    { onError: (err) => toast.error(err) },
+  );
+
   const assignedIds = (current.mentors ?? []).map((m) => m.id);
   const primaryAssigned = (current.mentors ?? []).find((m) => m.isPrimary);
   const pickedIsPrimary = primaryAssigned?.id === mentorId;
@@ -687,8 +690,28 @@ function PersonDialog({ person: initial, onClose, onChanged }) {
             <div className="tiny muted">נקלט ב-{fmtDateFull(person.intake_date)}</div>
           )}
         </div>
-        <Tag tone={statusTone(current.status)} >{STATUS_NAMES[current.status]}</Tag>
+        <span className="row row-end">
+          <Tag tone={statusTone(current.status)}>{current.status === 'archived' ? 'סיים/ה לעבוד' : STATUS_NAMES[current.status]}</Tag>
+          {myRole === 'manager' && person.base_role !== 'manager' && (
+            <Link to={`/settings?tab=permissions&user=${person.id}`} className="btn btn-sm"><KeyRound /> הרשאות</Link>
+          )}
+          {can('users', 'delete') && !current.left_on && current.status !== 'archived' && (
+            <button type="button" className="btn btn-sm" onClick={() => setLeaving(true)}><UserMinus /> סיום עבודה</button>
+          )}
+        </span>
       </div>
+
+      {(current.left_on || current.status === 'archived') && (
+        <Notice tone="warn" icon="ℹ" title={current.left_on ? `יום העבודה האחרון: ${fmtDateFull(current.left_on)}` : 'סיים/ה לעבוד'}>
+          {current.left_reason && <p>{current.left_reason}</p>}
+          {can('users', 'delete') && (
+            <button type="button" className="btn btn-sm" onClick={() => restore.run()} disabled={restore.busy}>החזרה לעבודה</button>
+          )}
+        </Notice>
+      )}
+      {leaving && (
+        <LeaveDialog person={person} onClose={() => setLeaving(false)} onDone={() => { detail.reload(); onChanged(); }} />
+      )}
 
       {myRole === 'manager' && (
         <RoleSection
@@ -708,7 +731,7 @@ function PersonDialog({ person: initial, onClose, onChanged }) {
           מנהל הטמעה אינו משויך לאתר, אינו משובץ ואינו מגיש זמינות.
         </Notice>
       ) : (
-      <StateView loading={domains.loading} error={domains.error}>
+      <StateView loading={domains.first} error={domains.error}>
         <Field label="תחומים" required={person.base_role !== 'mentor'}>
           <ChipPicker
             options={(domains.data?.domains ?? []).map((d) => ({ value: d.id, label: d.name }))}
@@ -839,7 +862,7 @@ function PersonDialog({ person: initial, onClose, onChanged }) {
         </div>
         {!mentors.loading && (mentors.data?.mentors ?? []).length === 0 && (
           <p className="small muted mt-3">
-            כדי להגדיר מדריך: סגור/י את החלון, עבור/י ללשונית "כולם", פתח/י את האדם ושנה/י את התפקיד שלו ל"מדריך".
+            כדי להגדיר מדריך: פותחים אדם מהלשונית ״כולם״ ומשנים את התפקיד שלו ל״מדריך״.
           </p>
         )}
         </>

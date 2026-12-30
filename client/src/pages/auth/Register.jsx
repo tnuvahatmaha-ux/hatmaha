@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, Navigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
-import { Field, Notice } from '../../components/ui/index.jsx';
+import { Field, Notice, GlyphIcon } from '../../components/ui/index.jsx';
 import { BrandMark } from '../../components/layout/Brand.jsx';
 
 export default function Register() {
@@ -43,7 +43,7 @@ export default function Register() {
       <div className="auth-shell">
         <div className="auth-card">
           <div className="state">
-            <div className="state-icon" aria-hidden="true">📧</div>
+            <div className="state-icon" aria-hidden="true"><GlyphIcon value="📧" size={40} /></div>
             <div className="state-title">נשלח אליך מייל אימות</div>
             <div className="state-text">
               פתח/י את הקישור שנשלח אל {form.email} כדי להשלים את ההרשמה.

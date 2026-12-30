@@ -1,3 +1,4 @@
+import { Plus } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useApi, useAction } from '../../lib/useApi.js';
 import { post, patch, del } from '../../lib/api.js';
@@ -20,7 +21,7 @@ export default function RulesTab() {
     <>
       <Panel
         title="מנוע החוקיות"
-        subtitle="חוקים שנבדקים בכל הגשה, שיבוץ ופרסום — וניתן לשנות אותם בלי פיתוח"
+        subtitle="חוקים שנבדקים בכל הגשה, שיבוץ ופרסום, וניתן לשנות אותם בלי פיתוח"
         actions={
           <Segmented
             label="תצוגה"
@@ -83,14 +84,14 @@ function RulesList() {
               ))}
             </select>
             <button type="button" className="btn btn-primary btn-sm" onClick={() => setEditing({})}>
-              + חוק חדש
+              <Plus /> חוק חדש
             </button>
           </>
         }
         flush
       >
         <StateView
-          loading={rules.loading}
+          loading={rules.first}
           error={rules.error}
           onRetry={rules.reload}
           empty={!rules.loading && (rules.data?.rules ?? []).length === 0}
@@ -297,7 +298,7 @@ function RuleForm({ rule, onClose, onSaved }) {
         </>
       }
     >
-      <StateView loading={conditionTypes.loading} error={conditionTypes.error} onRetry={conditionTypes.reload}>
+      <StateView loading={conditionTypes.first} error={conditionTypes.error} onRetry={conditionTypes.reload}>
         <Field label="שם החוק" required error={save.fieldErrors.name}>
           {(props) => (
             <input {...props} type="text" value={form.name}
@@ -460,7 +461,7 @@ function Simulator() {
     <>
       <Panel
         title="סימולטור חוקיות"
-        subtitle="בדיקת תרחיש מול החוקים הפעילים — בלי לשמור דבר ובלי ליצור חריגה"
+        subtitle="בדיקת תרחיש מול החוקים הפעילים, בלי לשמור דבר ובלי ליצור חריגה"
       >
         <div className="grid grid-2">
           <Field label="אירוע">

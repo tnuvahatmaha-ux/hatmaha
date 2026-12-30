@@ -1,3 +1,4 @@
+import { X } from 'lucide-react';
 import { Fragment, useMemo, useState } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useApi, useAction } from '../lib/useApi.js';
@@ -29,7 +30,7 @@ const statusOf = (pct) => (pct >= 100 ? { label: 'הושלם', tone: 'ok' } : pc
  * גאנט כללי אפשר לטעון מקובץ ולשייך אליו עובדים.
  */
 export default function Training() {
-  const { can, role } = usePermissions();
+  const { can, reachesOthers } = usePermissions();
   const toast = useToast();
   const [siteId, setSiteId] = useState('');
   const [domainId, setDomainId] = useState('');
@@ -38,9 +39,9 @@ export default function Training() {
   const [view, setView] = useState('table');
   const [importing, setImporting] = useState(false);
 
-  const self = role === 'implementer' || role === 'lead';
-  const canEdit = can('implementers', 'edit');
-  const canApprove = can('implementers', 'approve');
+  const self = !reachesOthers('training', 'view');
+  const canEdit = can('training', 'edit');
+  const canApprove = can('training', 'approve');
 
   const sites = useApi(self ? null : '/api/sites');
   const domains = useApi(self ? null : '/api/settings/domains');
@@ -65,7 +66,6 @@ export default function Training() {
     <>
       <ViewHead
         title="הכשרה"
-        subtitle="סטטוס שלבי ההכשרה של כל עובד, והתקדמות מאושרת באחוזים"
         actions={(
           <>
             <Segmented label="תצוגה" value={view} onChange={setView}
@@ -115,14 +115,14 @@ export default function Training() {
       )}
 
       <StateView
-        loading={plans.loading}
+        loading={plans.first}
         error={plans.error}
         onRetry={plans.reload}
         empty={!plans.loading && people.length === 0}
         emptyProps={{ icon: '🎓', title: 'אין מטמיעים בסינון הזה' }}
       >
         {view === 'table'
-          ? <StageTable people={people} canEdit={canEdit} autoApprove={role === 'manager'} onSelect={setSelected} onAdd={setAdding} onChanged={reload} />
+          ? <StageTable people={people} canEdit={canEdit} autoApprove={canApprove} onSelect={setSelected} onAdd={setAdding} onChanged={reload} />
           : <Gantt people={people} canEdit={canEdit} onSelect={setSelected} onAdd={setAdding} />}
       </StateView>
 
@@ -135,7 +135,7 @@ export default function Training() {
           stage={selected.item}
           person={selected.person}
           canEdit={canEdit}
-          autoApprove={role === 'manager'}
+          autoApprove={canApprove}
           onClose={() => setSelected(null)}
           onChanged={() => { setSelected(null); reload(); }}
         />
@@ -327,7 +327,7 @@ function StageDialog({ stage, person, canEdit, autoApprove, onClose, onChanged }
 
       <div className="divider" />
       <div className="bold small" style={{ marginBlockEnd: 6 }}>היסטוריית דיווחים</div>
-      <StateView loading={history.loading} error={history.error} onRetry={history.reload}
+      <StateView loading={history.first} error={history.error} onRetry={history.reload}
         empty={!history.loading && (history.data?.history ?? []).length === 0}
         emptyProps={{ icon: '📈', title: 'עדיין אין דיווחים' }}>
         <div className="table-wrap">
@@ -391,7 +391,7 @@ function AddStagesDialog({ person, onClose, onSaved }) {
         <button type="button" className="seg-btn" aria-pressed={mode === 'single'} onClick={() => setMode('single')}>שלב בודד</button>
       </div>
       {mode === 'track' ? (
-        <StateView loading={tracks.loading} error={tracks.error} onRetry={tracks.reload}>
+        <StateView loading={tracks.first} error={tracks.error} onRetry={tracks.reload}>
           {list.length === 0 ? (
             <Empty icon="🎓" title="אין תבניות הכשרה" text="מגדירים תבניות בהגדרות ← תבניות הכשרה." />
           ) : (
@@ -646,7 +646,7 @@ function ImportDialog({ people, onClose, onSaved }) {
                     <td><input value={r.title} onChange={(e) => setRow(i, { title: e.target.value })} aria-label="שם השלב" /></td>
                     <td><input type="date" value={r.startOn} onChange={(e) => setRow(i, { startOn: e.target.value })} aria-label="התחלה" /></td>
                     <td><input type="date" value={r.dueOn} min={r.startOn} onChange={(e) => setRow(i, { dueOn: e.target.value })} aria-label="סיום" /></td>
-                    <td><button type="button" className="btn btn-sm btn-ghost" onClick={() => setRows(rows.filter((_, j) => j !== i))} aria-label="הסרת השורה">✕</button></td>
+                    <td><button type="button" className="btn btn-sm btn-ghost" onClick={() => setRows(rows.filter((_, j) => j !== i))} aria-label="הסרת השורה"><X /></button></td>
                   </tr>
                 ))}
               </tbody>

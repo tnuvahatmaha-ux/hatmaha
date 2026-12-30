@@ -1,5 +1,5 @@
 import { query, withTransaction } from '../lib/db.js';
-import { toInstants, weekStartOf, weekDays, addDays } from '../lib/time.js';
+import { toInstants, weekStartOf, weekDays, addDays, today } from '../lib/time.js';
 import { AppError } from '../lib/errors.js';
 import { evaluate } from '../rules/engine.js';
 import { evaluateAndExecute } from '../rules/exceptions.js';
@@ -7,6 +7,7 @@ import { registerAction } from '../rules/actions.js';
 import { notify } from '../notifications/service.js';
 import { assertIfMatch } from '../lib/etag.js';
 import { siteRotations, CATEGORY_NAMES } from './rotation.js';
+import { reachIds } from '../permissions/scope.js';
 
 /**
  * סידור עבודה.
@@ -21,7 +22,7 @@ import { siteRotations, CATEGORY_NAMES } from './rotation.js';
 export async function versions(siteId, weekStart) {
   return query(
     `select v.id, v.site_id, v.week_start, v.version_number, v.status::text as status,
-            v.published_at, v.published_by, v.publish_note, v.row_version,
+            v.published_at, v.published_by, v.publish_note, v.row_version, v.publish_overrides,
             publisher.full_name as published_by_name,
             (select count(*)::int from roster_assignments ra
               where ra.version_id = v.id and ra.deleted_at is null) as assignment_count
@@ -96,7 +97,7 @@ async function copyAssignments(tx, fromVersionId, toVersionId) {
  * כל מה שמסך בונה הסידור צריך: מיקומים, משמרות, שיבוצים, והמועמדים
  * לכל תא — כל אחד עם סימון הזמינות שלו.
  */
-export async function board(versionId) {
+export async function board(versionId, principal) {
   const [version] = await query(
     `select v.*, s.name as site_name, s.timezone
        from roster_versions v join sites s on s.id = v.site_id
@@ -108,7 +109,7 @@ export async function board(versionId) {
   const days = weekDays(version.week_start);
 
   const [locations, shiftTypes, assignments, people, availability, constraints, declarations, phaseRows,
-    overrides, rotations] = await Promise.all([
+    overrides, rotations, weekNotes] = await Promise.all([
     query(
       `select id, name, capacity, periods::text[] as periods, rotation_cycle::text[] as rotation_cycle from locations
         where site_id = $1 and deleted_at is null and is_active order by name`,
@@ -137,6 +138,7 @@ export async function board(versionId) {
       `select p.id, p.full_name, p.base_role::text as base_role,
               array(select domain_id from user_domains ud
                      where ud.user_id = p.id and ud.deleted_at is null) as domain_ids,
+              p.left_on::text as left_on,
               array(select sub_category_id from user_sub_categories usc
                      where usc.user_id = p.id and usc.deleted_at is null) as sub_category_ids
          from profiles p
@@ -144,12 +146,13 @@ export async function board(versionId) {
         where sa.site_id = $1 and sa.deleted_at is null and sa.span @> current_date
           and p.status = 'active' and p.deleted_at is null
           and p.base_role in ('implementer', 'lead')
+          and (p.left_on is null or p.left_on >= $2::date)
         order by p.full_name`,
-      [version.site_id],
+      [version.site_id, version.week_start],
     ),
     query(
       `select c.cell_date, c.start_time, c.end_time, c.value::text as value,
-              d.user_id, d.status::text as status
+              d.id as declaration_id, d.user_id, d.status::text as status
          from availability_cells c
          join availability_declarations d on d.id = c.declaration_id
         where d.site_id = $1 and d.week_start = $2
@@ -157,20 +160,30 @@ export async function board(versionId) {
       [version.site_id, version.week_start],
     ),
     query(
-      `select cr.user_id, cr.starts_at, cr.ends_at, cr.status::text as status,
+      `select cr.id, cr.user_id, cr.starts_at, cr.ends_at, cr.status::text as status, cr.note,
+              cr.submitted_at, cr.decision_note,
+              exists (select 1 from exception_requests er
+                       where er.subject_type = 'constraint' and er.subject_id = cr.id
+                         and er.status = 'pending') as has_pending_exception,
+              (select er.id from exception_requests er
+                where er.subject_type = 'constraint' and er.subject_id = cr.id
+                  and er.status = 'pending' and er.deleted_at is null limit 1) as pending_exception_id,
               cr.constraint_date::text as constraint_date, cr.start_time, cr.end_time,
               ct.name_he as type_name
          from constraint_requests cr
          join constraint_types ct on ct.id = cr.constraint_type_id
         where cr.deleted_at is null
           and cr.status in ('submitted', 'approved')
-          and cr.constraint_date between $1::date and $1::date + 6`,
-      [version.week_start],
+          and cr.constraint_date between $1::date and $1::date + 6
+          and exists (select 1 from site_assignments sa
+                       where sa.user_id = cr.user_id and sa.site_id = $2
+                         and sa.deleted_at is null and sa.span @> current_date)`,
+      [version.week_start, version.site_id],
     ),
     // מי הגיש הצהרה לשבוע. הצהרה בלי תא חופף פירושה "יכול" — תאי "יכול"
     // אינם נשמרים, כי זו ברירת המחדל.
     query(
-      `select user_id, status::text as status
+      `select id, user_id, status::text as status, note, submitted_at, decision_note
          from availability_declarations
         where site_id = $1 and week_start = $2 and status <> 'draft'
           and superseded_at is null and deleted_at is null`,
@@ -193,9 +206,25 @@ export async function board(versionId) {
     ),
     // מי בסבב שבועי, ובאיזה סוג משמרת השבוע
     siteRotations(query, version.site_id, version.week_start),
+    query(
+      `select n.note, n.updated_at, p.full_name as updated_by_name
+         from roster_week_notes n left join profiles p on p.id = coalesce(n.updated_by, n.created_by)
+        where n.site_id = $1 and n.week_start = $2 and n.deleted_at is null`,
+      [version.site_id, version.week_start],
+    ),
   ]);
 
+  // הסיבה לאילוץ היא מידע אישי: רק מי שמוסמך להכריע באילוץ רואה אותה
+  const [decideRequests, decideAvailability] = await Promise.all([
+    reachIds(principal, 'requests', 'approve'),
+    reachIds(principal, 'availability', 'approve'),
+  ]);
+  const within = (ids, userId) =>
+    (userId !== principal.userId || principal.baseRole === 'manager') && (ids === null || ids.includes(userId));
+
   return {
+    weekNote: weekNotes[0] ?? null,
+    today: today(version.timezone),
     overrides,
     rotations: Object.fromEntries(rotations),
     version,
@@ -206,9 +235,51 @@ export async function board(versionId) {
     assignments,
     people,
     availability,
-    constraints,
-    declarations,
+    constraints: constraints.map((c) => {
+      const canDecide = within(decideRequests, c.user_id);
+      return { ...c, canDecide, note: canDecide ? c.note : null, decision_note: canDecide ? c.decision_note : null };
+    }),
+    declarations: declarations.map((d) => {
+      const canDecide = within(decideAvailability, d.user_id);
+      return { ...d, canDecide, note: canDecide ? d.note : null };
+    }),
   };
+}
+
+/** הערה כללית לשבוע — אחת לכל אתר ושבוע, משותפת לכל הגרסאות. ריק = מחיקה */
+export async function setWeekNote(actor, { siteId, weekStart, note }) {
+  const text = (note ?? '').trim();
+  return withTransaction({ actorId: actor.userId }, async (tx) => {
+    if (!text) {
+      await tx.query(
+        `update roster_week_notes set deleted_at = now(), deleted_by = $3
+          where site_id = $1 and week_start = $2 and deleted_at is null`,
+        [siteId, weekStart, actor.userId],
+      );
+      return { note: null };
+    }
+    const [row] = await tx.query(
+      `insert into roster_week_notes (site_id, week_start, note) values ($1, $2, $3)
+       on conflict (site_id, week_start) where deleted_at is null
+       do update set note = excluded.note
+       returning note, updated_at`,
+      [siteId, weekStart, text],
+    );
+    return { ...row, updated_by_name: actor.fullName };
+  });
+}
+
+/** ההערות של השבועות שבטווח, לאתרים נתונים — ללו״ז האישי ולו״ז הצוות */
+export async function weekNotes(siteIds, from, to) {
+  if (!siteIds.length) return [];
+  return query(
+    `select n.site_id, s.name as site_name, n.week_start::text as week_start, n.note
+       from roster_week_notes n join sites s on s.id = n.site_id
+      where n.site_id = any($1::uuid[]) and n.deleted_at is null
+        and n.week_start between $2::date - 6 and $3::date
+      order by n.week_start, s.name`,
+    [siteIds, from, to],
+  );
 }
 
 /* ───────────────────────── שיבוץ ───────────────────────── */
@@ -294,7 +365,13 @@ export async function assign(actor, versionId, input, meta) {
       throw new AppError('E_READ_ONLY', 'גרסת הסידור פורסמה ואינה ניתנת לשינוי');
     }
 
-    const [person] = await tx.query('select full_name from profiles where id = $1', [input.userId]);
+    const [person] = await tx.query(
+      `select full_name, status::text as status, left_on::text as left_on from profiles where id = $1`,
+      [input.userId],
+    );
+    if (!person || person.status !== 'active' || (person.left_on && person.left_on < input.date)) {
+      throw new AppError('E_VALIDATION', `${person?.full_name ?? 'העובד'} אינו פעיל בתאריך הזה`);
+    }
 
     return evaluateAndExecute(tx, built.ctx, {
       meta: { actorId: actor.userId, traceId: meta?.traceId },
@@ -316,8 +393,60 @@ export async function assign(actor, versionId, input, meta) {
   });
 }
 
+/**
+ * שיבוץ של עובד לכמה ימים בבת אחת. כל יום נבדק ונשמר בנפרד: יום שנחסם
+ * (חפיפה, אילוץ, המיקום לא פעיל בשלב הזה) מדולג עם הסיבה, והשאר נשמרים.
+ */
+export async function assignMany(actor, versionId, { dates, ...input }, meta) {
+  const [version] = await query(
+    `select v.site_id, v.week_start::text as week_start, v.status::text as status
+       from roster_versions v where v.id = $1 and v.deleted_at is null`,
+    [versionId],
+  );
+  if (!version) throw new AppError('E_NOT_FOUND', 'גרסת הסידור המבוקשת לא נמצאה');
+  if (version.status !== 'draft') throw new AppError('E_READ_ONLY', 'גרסת הסידור פורסמה ואינה ניתנת לשינוי');
+
+  const days = [...new Set(dates)].sort();
+  if (days.some((d) => d < version.week_start || d > addDays(version.week_start, 6))) {
+    throw new AppError('E_VALIDATION', 'אחד התאריכים אינו בשבוע של הסידור');
+  }
+
+  // המשמרת והמיקום קיימים רק בשלבים שהוגדרו להם
+  const active = new Set((await query(
+    `select d.day from (select x::date as day0, x as day from unnest($1::text[]) x) d
+       join locations l on l.id = $2
+       left join shift_types st on st.id = $3
+      where app.site_period_on($4, d.day0) = any(l.periods)
+        and (st.id is null or st.period is null or st.period = app.site_period_on($4, d.day0))`,
+    [days, input.locationId, input.shiftTypeId ?? null, version.site_id],
+  )).map((r) => r.day));
+
+  const results = [];
+  for (const date of days) {
+    if (!active.has(date)) {
+      results.push({ date, status: 'skipped', message: 'המשמרת אינה קיימת במיקום ביום הזה' });
+      continue;
+    }
+    try {
+      const out = await assign(actor, versionId, { ...input, date }, meta);
+      results.push({
+        date,
+        status: out.status === 'approval_required' ? 'pending' : 'assigned',
+        message: out.warnings?.[0]?.message ?? out.exceptions?.[0]?.message ?? null,
+      });
+    } catch (err) {
+      if (!(err instanceof AppError)) throw err;
+      results.push({ date, status: 'skipped', message: err.message });
+    }
+  }
+  const count = (status) => results.filter((r) => r.status === status).length;
+  return { results, assigned: count('assigned'), pending: count('pending'), skipped: count('skipped') };
+}
+
 /** הפעולה עצמה — רצה בשיבוץ רגיל, וגם כשחריגה אושרה */
-registerAction('roster.assign', async (tx, payload, meta) => {
+registerAction('roster.assign', async (tx, input, meta) => {
+  // חריגה שאושרה אחרי שהגרסה פורסמה בכל זאת נכנסת לטיוטה הפתוחה של אותו שבוע
+  const payload = { ...input, versionId: await openDraftFor(tx, input.versionId) };
   const built = await assignmentContext(tx, { versionId: payload.versionId, ...payload });
 
   if (built.version.status !== 'draft') {
@@ -350,6 +479,18 @@ registerAction('roster.assign', async (tx, payload, meta) => {
   );
   return row;
 });
+
+async function openDraftFor(tx, versionId) {
+  const [row] = await tx.query(
+    `select coalesce(
+       (select d.id from roster_versions d
+         where v.status <> 'draft' and d.site_id = v.site_id and d.week_start = v.week_start
+           and d.status = 'draft' and d.deleted_at is null), v.id) as id
+       from roster_versions v where v.id = $1`,
+    [versionId],
+  );
+  return row?.id ?? versionId;
+}
 
 export async function unassign(actor, assignmentId, req) {
   return withTransaction({ actorId: actor.userId }, async (tx) => {
@@ -623,6 +764,8 @@ export async function duplicateWeek(actor, versionId, { targetWeekStart, mode = 
 
       const { startsAt, endsAt } = toInstants(date, startTime, endTime, source.timezone);
 
+      // בלי savepoint שגיאה אחת מבטלת את כל הטרנזקציה, וגם השיבוצים הבאים נכשלים
+      await tx.query('savepoint dup');
       try {
         await tx.query(
           `insert into roster_assignments
@@ -634,8 +777,10 @@ export async function duplicateWeek(actor, versionId, { targetWeekStart, mode = 
             startTime, endTime, startsAt, endsAt, a.domain_id, a.sub_category_id, a.note,
           ],
         );
+        await tx.query('release savepoint dup');
         created += 1;
       } catch (err) {
+        await tx.query('rollback to savepoint dup');
         // חפיפה שנוצרה בעקבות הרוטציה, או שורה שכבר הועתקה — מדלגים
         // ומדווחים, במקום להפיל את כל השכפול
         if (['E_CONFLICT', 'E_DUPLICATE', 'E_RULE_BLOCKED'].includes(err.code)) {
@@ -780,7 +925,7 @@ export async function validateVersion(actor, versionId) {
  * אידמפוטנטי: פרסום חוזר של גרסה שכבר פורסמה מחזיר את אותה התוצאה.
  * הגרסה מוקפאת עם Snapshot, ונפתח עותק שלה כטיוטה הבאה.
  */
-export async function publish(actor, versionId, { note, req, traceId } = {}) {
+export async function publish(actor, versionId, { note, force = false, req, traceId } = {}) {
   return withTransaction({ actorId: actor.userId, traceId }, async (tx) => {
     const version = await tx.lock('roster_versions', versionId);
     if (!version || version.deleted_at) {
@@ -812,26 +957,37 @@ export async function publish(actor, versionId, { note, req, traceId } = {}) {
     if (check.assignmentCount === 0) {
       throw new AppError('E_VALIDATION', 'אין שיבוצים בטיוטה לפרסום');
     }
-    if (check.issues.some((i) => i.severity === 'blocking')) {
+    if (!force && check.issues.some((i) => i.severity === 'blocking')) {
       throw new AppError('E_RULE_BLOCKED', 'לא ניתן לפרסם — קיימות חריגות חוסמות', {
         details: { issues: check.issues.filter((i) => i.severity === 'blocking') },
       });
     }
-    if (check.openExceptions.length > 0) {
+    if (!force && check.openExceptions.length > 0) {
       throw new AppError('E_PENDING_APPROVAL', 'לא ניתן לפרסם — קיימות חריגות הממתינות לאישור', {
         status: 409,
         details: { openExceptions: check.openExceptions },
       });
     }
 
+    // פרסום בכל זאת: ממה התעלמו נשמר על הגרסה. חריגות ממתינות נשארות פתוחות.
+    const ignored = check.issues.filter((i) => i.severity !== 'warning');
+    const overrides = force && (ignored.length || check.openExceptions.length)
+      ? {
+          by: actor.userId,
+          byName: actor.fullName,
+          issues: ignored.map(({ severity, who, ruleName, message }) => ({ severity, who, ruleName, message })),
+          openExceptions: check.openExceptions.map((e) => ({ id: e.id, summary: e.summary })),
+        }
+      : null;
+
     const snapshot = await buildSnapshot(tx, version);
 
     await tx.query(
       `update roster_versions
           set status = 'published', published_at = now(), published_by = $2,
-              published_snapshot = $3, publish_note = $4
+              published_snapshot = $3, publish_note = $4, publish_overrides = $5
         where id = $1`,
-      [versionId, actor.userId, JSON.stringify(snapshot), note ?? null],
+      [versionId, actor.userId, JSON.stringify(snapshot), note ?? null, overrides && JSON.stringify(overrides)],
     );
 
     // הגרסה הקודמת שפורסמה לאותו שבוע יורדת לארכיון
@@ -882,6 +1038,7 @@ export async function publish(actor, versionId, { note, req, traceId } = {}) {
       publishedAt: new Date().toISOString(),
       nextDraftId: nextDraft.id,
       notified: affected.length,
+      overridden: overrides ? overrides.issues.length + overrides.openExceptions.length : 0,
       warnings: check.issues.filter((i) => i.severity !== 'blocking'),
     };
   });
@@ -999,12 +1156,43 @@ export async function mine(userId, { from, to }) {
   );
 }
 
+/** הנתונים לייצוא האקסל: מטריצת ימים × משמרות, וההערה הכללית לשבוע */
+export async function exportMatrix(versionId) {
+  const [version] = await query(
+    `select v.week_start::text as week_start, v.version_number, v.status::text as status, s.name as site_name,
+            (select n.note from roster_week_notes n
+              where n.site_id = v.site_id and n.week_start = v.week_start and n.deleted_at is null) as week_note
+       from roster_versions v join sites s on s.id = v.site_id where v.id = $1`,
+    [versionId],
+  );
+  const rows = await query(
+    `select ra.assignment_date::text as date, l.name as location, coalesce(d.name, 'כללי') as domain,
+            coalesce(st.category, app.shift_category_for(ra.start_time))::text as category,
+            ra.start_time, ra.end_time, p.full_name as name, ra.note
+       from roster_assignments ra
+       join profiles p on p.id = ra.user_id
+       join locations l on l.id = ra.location_id
+       left join shift_types st on st.id = ra.shift_type_id
+       left join domains d on d.id = ra.domain_id
+      where ra.version_id = $1 and ra.deleted_at is null
+      order by ra.start_time, l.name, p.full_name`,
+    [versionId],
+  );
+  const time = (r) => `${r.start_time.slice(0, 5)}–${r.end_time.slice(0, 5)}`;
+  return {
+    version,
+    days: weekDays(version.week_start),
+    byDomain: rows.map((r) => ({ ...r, text: `${r.name} · ${r.location} ${time(r)}` })),
+    byLocation: rows.map((r) => ({ ...r, text: `${r.name} ${time(r)}` })),
+  };
+}
+
 /** שורות לייצוא CSV */
 export async function exportRows(versionId) {
   const rows = await query(
     `select ra.assignment_date, l.name as location_name, st.name as shift_name,
             ra.start_time, ra.end_time, p.full_name, d.name as domain_name,
-            sc.name as sub_category_name
+            sc.name as sub_category_name, ra.note
        from roster_assignments ra
        join profiles p on p.id = ra.user_id
        join locations l on l.id = ra.location_id
@@ -1026,5 +1214,6 @@ export async function exportRows(versionId) {
     מטמיע: r.full_name,
     תחום: r.domain_name ?? '',
     'תת-קטגוריה': r.sub_category_name ?? '',
+    הערה: r.note ?? '',
   }));
 }

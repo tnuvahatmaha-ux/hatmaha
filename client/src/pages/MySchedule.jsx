@@ -1,9 +1,11 @@
 import { useState } from 'react';
+import { NotebookPen } from 'lucide-react';
 import { useApi } from '../lib/useApi.js';
 import { ViewHead } from '../components/layout/AppLayout.jsx';
-import { Panel, StateView, Tag, Segmented, WeekNav, Empty, Notice } from '../components/ui/index.jsx';
-import { fmtDate, fmtTime, fmtWeekRange, dayName, today, addDays, weekStartOf, weekDays } from '../lib/format.js';
+import { Panel, StateView, Segmented, WeekNav, Empty, Notice } from '../components/ui/index.jsx';
+import { fmtDate, fmtWeekRange, dayName, today, addDays, weekStartOf, weekDays } from '../lib/format.js';
 import { usePermissions } from '../context/PermissionsContext.jsx';
+import { ScheduleRow } from '../components/ScheduleRow.jsx';
 import { ActivityDetailDialog } from '../components/ActivityDetail.jsx';
 import { PersonReport } from '../components/PersonReport.jsx';
 
@@ -28,7 +30,6 @@ export default function MySchedule() {
     <>
       <ViewHead
         title="הלו״ז שלי"
-        subtitle={view === 'hours' ? 'שעות עבודה, נוכחות וחופשים — לפי שבוע וחודש' : 'שיבוצים, פעילויות ואילוצים — מגרסאות הסידור שפורסמו בלבד'}
         actions={
           <>
             <Segmented
@@ -59,12 +60,20 @@ export default function MySchedule() {
 
       {overlaps.length > 0 && (
         <Notice tone="danger" icon="⚠" title="יש חפיפות בלו״ז שלך">
-          {overlaps.length / 2} התנגשויות. פנה/י למנהל ההטמעה או למדריך שלך.
+          כדאי לפנות למדריך או למנהל ההטמעה.
         </Notice>
       )}
 
+      {(schedule.data?.weekNotes ?? []).map((n) => (
+        <div key={`${n.site_id}-${n.week_start}`} className="note-strip">
+          <NotebookPen size={17} aria-hidden="true" />
+          <div>{(schedule.data.weekNotes.length > 1) && <strong>{n.site_name}, שבוע {fmtDate(n.week_start)}: </strong>}{n.note}</div>
+        </div>
+      ))}
+
       <StateView
-        loading={schedule.loading}
+        skeleton
+        loading={schedule.first}
         error={schedule.error}
         onRetry={schedule.reload}
         empty={!schedule.loading && items.length === 0}
@@ -75,49 +84,12 @@ export default function MySchedule() {
           if (mode === 'week' && dayItems.length === 0) return null;
 
           return (
-            <Panel key={date} title={`${dayName(date)} · ${fmtDate(date)}`} flush>
+            <Panel key={date} title={`${dayName(date)} ${fmtDate(date)}${date === today() ? ', היום' : ''}`} flush>
               {dayItems.length === 0 ? (
                 <Empty icon="☕" title="אין פעילויות ביום הזה" />
               ) : (
-                <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-                  {dayItems.map((item) => (
-                    <li
-                      key={`${item.kind}-${item.id}`}
-                      onClick={item.kind === 'activity' ? () => setOpenActivity(item.id) : undefined}
-                      onKeyDown={item.kind === 'activity' ? (e) => { if (e.key === 'Enter') setOpenActivity(item.id); } : undefined}
-                      tabIndex={item.kind === 'activity' ? 0 : undefined}
-                      role={item.kind === 'activity' ? 'button' : undefined}
-                      style={{
-                        cursor: item.kind === 'activity' ? 'pointer' : undefined,
-                        display: 'flex', gap: 'var(--space-3)', alignItems: 'center',
-                        padding: 'var(--space-3) var(--space-4)',
-                        borderBlockEnd: '1px solid var(--line-soft)',
-                        background: item.overlap ? 'var(--danger-bg)' : undefined,
-                      }}
-                    >
-                      <div className="tnum bold" style={{ minWidth: 56 }}>
-                        {fmtTime(item.starts_at)}
-                        <div className="tiny muted">{fmtTime(item.ends_at)}</div>
-                      </div>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div className="bold">{item.title}</div>
-                        <div className="small muted">
-                          {[item.site_name, item.location_name].filter(Boolean).join(' · ') || '—'}
-                        </div>
-                        {item.note && (
-                          <div className="small" style={{ color: 'var(--primary)', marginBlockStart: 2 }}>
-                            הערה: {item.note}
-                          </div>
-                        )}
-                      </div>
-                      {item.overlap && <Tag tone="danger">חפיפה</Tag>}
-                      {item.as_instructor && <Tag tone="accent">מעביר/ה</Tag>}
-                      {item.kind === 'activity' && <span className="tiny muted" aria-hidden="true">פירוט ›</span>}
-                      <Tag tone={{ shift: 'accent', activity: '', constraint: 'warn' }[item.kind]}>
-                        {{ shift: 'משמרת', activity: 'פעילות', constraint: 'אילוץ' }[item.kind]}
-                      </Tag>
-                    </li>
-                  ))}
+                <ul className="sched-list">
+                  {dayItems.map((item) => <ScheduleRow key={`${item.kind}-${item.id}`} item={item} onOpen={setOpenActivity} />)}
                 </ul>
               )}
             </Panel>

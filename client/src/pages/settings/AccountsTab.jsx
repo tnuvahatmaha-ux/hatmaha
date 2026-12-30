@@ -33,11 +33,11 @@ export default function AccountsTab() {
     <>
       <Panel
         title="משתמשים וסיסמאות"
-        subtitle="שם המשתמש להתחברות הוא כתובת הדוא״ל. סיסמה שמשתמש בחר שמורה מוצפנת ואי אפשר לצפות בה — אפשר לאפס אותה לסיסמה חדשה."
+        subtitle="שם המשתמש להתחברות הוא כתובת הדוא״ל. סיסמה שמשתמש בחר שמורה מוצפנת ואי אפשר לצפות בה, אפשר לאפס אותה לסיסמה חדשה."
         actions={<input type="search" placeholder="חיפוש שם או דוא״ל" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 220 }} aria-label="חיפוש" />}
         flush
       >
-        <StateView loading={accounts.loading} error={accounts.error} onRetry={accounts.reload}
+        <StateView loading={accounts.first} error={accounts.error} onRetry={accounts.reload}
           empty={!accounts.loading && list.length === 0} emptyProps={{ icon: '👤', title: 'לא נמצאו משתמשים' }}>
           <div className="table-wrap">
             <table className="table table-cards">

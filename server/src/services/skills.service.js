@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs';
 import { query, withTransaction } from '../lib/db.js';
 import { AppError } from '../lib/errors.js';
 import { notify } from '../notifications/service.js';
+import { isWide } from '../permissions/scope.js';
 
 /**
  * סקילומטר.
@@ -13,12 +14,13 @@ import { notify } from '../notifications/service.js';
  * מטמיע רואה ועורך רק את התחומים (ותתי-התחומים) שלו. מנהל רואה הכול.
  */
 
-const isManager = (p) => p.baseRole === 'manager';
+/** מי שרואה את כל התחומים: מנהל, או מי שקיבל רמה אישית ללשונית */
+const seesAll = (p) => p.all || isWide(p, 'skills', 'view');
 const NO_SUB = '00000000-0000-0000-0000-000000000000';
 
 /** התחומים שהמשתמש רשאי לדרג בהם. null = כולם */
 function domainFilter(principal) {
-  if (isManager(principal)) return null;
+  if (seesAll(principal)) return null;
   const ids = principal.scopes.domainIds ?? [];
   if (ids.length === 0 && principal.baseRole === 'mentor') return null;
   return ids;
@@ -26,7 +28,7 @@ function domainFilter(principal) {
 
 /** תתי-התחומים של המשתמש בתחום — ריק פירושו "כל התחום" */
 function subFilter(principal) {
-  if (isManager(principal)) return null;
+  if (seesAll(principal)) return null;
   return principal.scopes.subCategoryIds ?? [];
 }
 
@@ -375,8 +377,25 @@ export async function sheet(principal, roundId, { domainId } = {}) {
   let total = 0;
   for (const u of users) for (const t of topics) if (relevant(u, t)) total += 1;
 
+  // למה אין מה למלא: בלי זה המסך ריק ולא ברור מה חסר
+  const [counts] = await query(
+    `select (select count(*)::int from skill_round_topics rt join skill_topics t on t.id = rt.topic_id and t.deleted_at is null
+              where rt.round_id = $1) as round_topics,
+            (select count(*)::int from end_users where site_id = $2 and deleted_at is null and is_active) as site_users,
+            (select count(*)::int from end_users where site_id = $2 and deleted_at is null and is_active
+                and domain_id is null) as users_without_domain`,
+    [roundId, round.site_id],
+  );
+  const lockReason = round.status === 'draft' ? 'draft'
+    : round.status === 'closed' ? 'closed'
+      : counts.round_topics === 0 ? 'no_topics'
+        : counts.site_users === 0 ? 'no_users'
+          : total === 0 ? (domains?.length === 0 ? 'no_domain' : 'no_match') : null;
+
   return {
     round,
+    counts,
+    lockReason,
     domains: availableDomains,
     topics,
     users,
@@ -463,7 +482,7 @@ export async function summary({ siteId, roundId }) {
   if (!round) return { round: null, rounds };
   const previous = rounds.find((r) => r.round_no < round.round_no);
 
-  const managerView = { baseRole: 'manager', scopes: {} };
+  const managerView = { all: true, scopes: {} };
   const s = await sheet(managerView, round.id);
 
   const people = await query(
@@ -487,8 +506,21 @@ export async function summary({ siteId, roundId }) {
     byDomain.set(key, d);
   }
 
+  // לגרפים: כמה תאים בכל ציון, וממוצע לכל נושא
+  const distribution = [1, 2, 3, 4].map((score) => ({ score, count: s.scores.filter((x) => x.score === score).length }));
+  const topics = s.topics.map((t) => {
+    const own = s.scores.filter((x) => x.topic_id === t.id);
+    return {
+      id: t.id, name: t.name, rated: own.length,
+      domain: s.domains.find((d) => d.id === t.domain_id)?.name ?? '',
+      avg: own.length ? Math.round((own.reduce((sum, x) => sum + x.score, 0) / own.length) * 100) / 100 : null,
+    };
+  }).filter((t) => t.avg !== null).sort((a, b) => a.avg - b.avg);
+
   const sorted = [...people].sort((a, b) => b.avg_score - a.avg_score);
   return {
+    distribution,
+    topics,
     round,
     previousRound: previous ?? null,
     rounds,
@@ -662,7 +694,7 @@ function addDomainSheet(wb, name, topics, users, scoreMap, noteMap) {
 
 /** קובץ לתחום אחד, או קובץ מלא — גיליון סיכום וגיליון לכל תחום */
 export async function exportWorkbook(roundId, { domainId } = {}) {
-  const managerView = { baseRole: 'manager', scopes: {} };
+  const managerView = { all: true, scopes: {} };
   const s = await sheet(managerView, roundId, { domainId });
   const scoreMap = new Map(s.scores.map((x) => [`${x.end_user_id}|${x.topic_id}`, x.score]));
   const noteMap = new Map(s.notes.map((n) => [n.end_user_id, n.note]));

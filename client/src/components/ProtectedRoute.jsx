@@ -1,7 +1,7 @@
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import { usePermissions } from '../context/PermissionsContext.jsx';
-import { Loading } from './ui/index.jsx';
+import { Forbidden, Loading } from './ui/index.jsx';
 
 /** מפנה להתחברות, ושומר לאן המשתמש ניסה להגיע */
 export function ProtectedRoute({ children }) {
@@ -24,17 +24,12 @@ export function ProtectedRoute({ children }) {
 }
 
 /** מסך שדורש הרשאה מסוימת */
-export function RequirePermission({ resource, action, children }) {
-  const { can, loading } = usePermissions();
-  if (loading) return <Loading />;
-  if (!can(resource, action)) {
-    return (
-      <div className="state">
-        <div className="state-icon" aria-hidden="true">🔒</div>
-        <div className="state-title">אין לך הרשאה למסך הזה</div>
-        <div className="state-text">פנה/י למנהל ההטמעה אם נדרשת לך גישה.</div>
-      </div>
-    );
+export function RequirePermission({ resource, action, when, children }) {
+  const permissions = usePermissions();
+  const { can, loading, profile } = permissions;
+  if (loading && !profile) return <Loading />;
+  if (!(when ? when(permissions) : can(resource, action))) {
+    return <Forbidden text="פנה/י למנהל ההטמעה אם נדרשת לך גישה למסך הזה." />;
   }
   return children;
 }

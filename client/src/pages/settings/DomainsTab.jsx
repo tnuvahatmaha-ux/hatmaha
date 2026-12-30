@@ -84,7 +84,7 @@ export default function DomainsTab() {
       </form>
 
       <StateView
-        loading={domains.loading}
+        loading={domains.first}
         error={domains.error}
         onRetry={domains.reload}
         empty={!domains.loading && (domains.data?.domains ?? []).length === 0}

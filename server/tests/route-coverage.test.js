@@ -23,6 +23,7 @@ const SELF_SCOPED = new Set([
   'PUT /notifications/preferences',
   'GET /exceptions/',
   'GET /exceptions/:id',
+  'POST /exceptions/decisions', // canDecide לכל פריט
   'POST /exceptions/:id/decision', // בודק canDecide בתוך ה-handler, מול נושא החריגה
   'GET /updates/inbox',
   'GET /updates/:id',                       // נמען או שולח בלבד — נבדק ב-service

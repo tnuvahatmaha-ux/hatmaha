@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useApi, useAction } from '../../lib/useApi.js';
-import { get, post, del, newIdempotencyKey } from '../../lib/api.js';
+import { post, put, del, newIdempotencyKey } from '../../lib/api.js';
 import { useToast } from '../../context/ToastContext.jsx';
 import { Panel, StateView, Tag, Notice, Field, Empty } from '../../components/ui/index.jsx';
 import { fmtDateTime, fmtDateFull, ROLE_NAMES, SCOPE_NAMES } from '../../lib/format.js';
@@ -11,19 +12,159 @@ const ACTION_LABELS = {
   approve: 'אישור', publish: 'פרסום', export: 'ייצוא', manage: 'ניהול',
 };
 
+const LEVELS = { none: 'ללא גישה', view: 'צפייה', edit: 'עריכה', manage: 'ניהול' };
+
 /**
- * מסך ההרשאות — AC-02 ו-AC-03.
+ * מסך ההרשאות.
  *
- * הזרימה היא בדיוק זו שב-§3.2: בחירת משתמש → פונקציה → פעולה → Scope →
- * תוקף → סיבה → תצוגה מקדימה של ההרשאות האפקטיביות → שמירה.
- * התצוגה המקדימה היא קריאה בלבד ואינה שומרת דבר.
+ * טבלה אחת: שורה לכל לשונית במערכת, ורמה לכל שורה. מה שלא נבחר נשאר לפי
+ * התפקיד. ההרשאות הנקודתיות (פעולה בודדת, שלילה, תחום) נשארו למטה, למקרים
+ * שהרמות לא מכסות.
  */
 export default function PermissionsTab() {
-  const toast = useToast();
-  const [userId, setUserId] = useState('');
-  const [search, setSearch] = useState('');
+  const [params, setParams] = useSearchParams();
+  const [advanced, setAdvanced] = useState(false);
+  const userId = params.get('user') ?? '';
+  const users = useApi('/api/users', { status: 'active', limit: 500 });
+  const people = users.data?.users ?? [];
+  const selectedUser = people.find((u) => u.id === userId);
 
-  const users = useApi('/api/users', { q: search, limit: 200 });
+  return (
+    <>
+      <div className="toolbar">
+        <select value={userId} onChange={(e) => setParams({ tab: 'permissions', ...(e.target.value && { user: e.target.value }) })} aria-label="בחירת משתמש" style={{ minWidth: 260 }}>
+          <option value="">בחירת אדם</option>
+          {['mentor', 'lead', 'implementer', 'manager'].map((role) => (
+            <optgroup key={role} label={ROLE_NAMES[role]}>
+              {people.filter((u) => u.base_role === role).map((u) => <option key={u.id} value={u.id}>{u.full_name}</option>)}
+            </optgroup>
+          ))}
+        </select>
+      </div>
+      {userId ? (
+        <>
+          <TabLevels key={userId} userId={userId} />
+          <details className="advanced" onToggle={(e) => setAdvanced(e.currentTarget.open)}>
+            <summary>הרשאות נקודתיות ומה האדם יכול לעשות בפועל</summary>
+            {advanced && <Grants key={userId} userId={userId} selectedUser={selectedUser} />}
+          </details>
+        </>
+      ) : (
+        <Panel><Empty icon="🔑" title="בחירת אדם תציג כאן את ההרשאות שלו" text="לכל לשונית אפשר לקבוע אם האדם רואה, עורך או מנהל אותה." /></Panel>
+      )}
+    </>
+  );
+}
+
+function TabLevels({ userId }) {
+  const toast = useToast();
+  const query = useApi(`/api/permissions/users/${userId}/tabs`);
+  const sites = useApi('/api/sites');
+  const [draft, setDraft] = useState({});
+  const [reason, setReason] = useState('');
+  const { user, tabs = [], editable } = query.data ?? {};
+
+  const valueOf = (t) => draft[t.id] ?? { level: t.expired ? null : t.level, siteIds: t.siteIds, validTo: t.validTo?.slice(0, 10) ?? '' };
+  const change = (t, patch) => setDraft((d) => ({ ...d, [t.id]: { ...valueOf(t), ...d[t.id], ...patch } }));
+  const changed = Object.keys(draft).length;
+
+  const save = useAction(
+    async () => {
+      const levels = Object.entries(draft).map(([tab, d]) => ({
+        tab,
+        level: d.level,
+        siteIds: d.level && d.level !== 'none' ? d.siteIds : [],
+        validTo: d.level && d.validTo ? new Date(`${d.validTo}T23:59:59`).toISOString() : null,
+      }));
+      const data = await put(`/api/permissions/users/${userId}/tabs`, { levels, reason: reason.trim() || null });
+      query.setData(data);
+      setDraft({});
+      setReason('');
+      toast.success('ההרשאות נשמרו ונכנסו לתוקף');
+    },
+    { onError: (err) => toast.error(err) },
+  );
+
+  return (
+    <StateView loading={query.first} skeleton error={query.error} onRetry={query.reload}>
+      {user && !editable && <Notice icon="ℹ">למנהל הטמעה יש גישה מלאה לכל המערכת. כדי לצמצם אותה צריך לשנות לו תפקיד במסך ״אנשים״.</Notice>}
+      {user && editable && (
+        <Panel
+          title={user.full_name}
+          subtitle={`${ROLE_NAMES[user.base_role]}. רקע אפור מסמן את הרמה של התפקיד. גם כשהיא ״ללא גישה״, האדם רואה את הבקשות, הנוכחות וההכשרה של עצמו`}
+          flush
+        >
+          <div className="table-wrap">
+            <table className="table table-cards level-table">
+              <thead><tr><th>לשונית</th><th>רמה</th><th>אתרים</th><th>בתוקף עד</th><th /></tr></thead>
+              <tbody>
+                {tabs.map((t) => {
+                  const v = valueOf(t);
+                  const active = v.level && v.level !== 'none';
+                  return (
+                    <tr key={t.id}>
+                      <td data-label="לשונית" className="bold">{t.label}{draft[t.id] && <> <Tag tone="accent">לא נשמר</Tag></>}</td>
+                      <td data-label="רמה">
+                        <div className="levels" role="group" aria-label={`רמה: ${t.label}`}>
+                          {Object.entries(LEVELS).map(([level, label]) => (
+                            <button key={level} type="button" aria-pressed={v.level === level} disabled={!t.levels.includes(level)}
+                              className={!v.level && t.roleLevel === level ? 'is-role' : undefined}
+                              title={t.roleLevel === level ? 'ברירת המחדל של התפקיד' : undefined}
+                              onClick={() => change(t, { level })}>{label}</button>
+                          ))}
+                        </div>
+                      </td>
+                      <td data-label="אתרים">
+                        {t.bySite && active ? (
+                          <SiteChoice sites={sites.data?.sites ?? []} value={v.siteIds} onChange={(siteIds) => change(t, { siteIds })} />
+                        ) : <span className="muted">{v.level ? '—' : 'לפי התפקיד'}</span>}
+                      </td>
+                      <td data-label="בתוקף עד">
+                        {v.level ? <input type="date" value={v.validTo} onChange={(e) => change(t, { validTo: e.target.value })} aria-label={`בתוקף עד: ${t.label}`} style={{ width: 'auto' }} />
+                          : <span className="muted">{t.expired ? 'פג תוקף' : '—'}</span>}
+                      </td>
+                      <td>{v.level && <button type="button" className="btn btn-sm btn-ghost" onClick={() => change(t, { level: null, siteIds: [], validTo: '' })}>לפי התפקיד</button>}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {changed > 0 && (
+            <div className="select-bar">
+              <strong>{changed === 1 ? 'שינוי אחד לא נשמר' : `${changed} שינויים לא נשמרו`}</strong>
+              <input type="text" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="סיבה (לא חובה)" aria-label="סיבה" maxLength={500} style={{ maxWidth: 260 }} />
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => save.run()} disabled={save.busy}>{save.busy ? 'שומר…' : 'שמירה'}</button>
+              <button type="button" className="btn btn-sm" onClick={() => setDraft({})}>ביטול</button>
+            </div>
+          )}
+        </Panel>
+      )}
+    </StateView>
+  );
+}
+
+/** כל האתרים, או אתרים מסוימים */
+function SiteChoice({ sites, value, onChange }) {
+  const names = value.map((id) => sites.find((s) => s.id === id)?.name).filter(Boolean);
+  return (
+    <details className="pick-list">
+      <summary>{names.length ? names.join(', ') : 'כל האתרים'}</summary>
+      <div>
+        <label className="check small"><input type="checkbox" checked={!value.length} onChange={() => onChange([])} /> <span>כל האתרים</span></label>
+        {sites.map((s) => (
+          <label key={s.id} className="check small">
+            <input type="checkbox" checked={value.includes(s.id)} onChange={() => onChange(value.includes(s.id) ? value.filter((x) => x !== s.id) : [...value, s.id])} />
+            <span>{s.name}</span>
+          </label>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function Grants({ userId, selectedUser }) {
+  const toast = useToast();
   const catalog = useApi('/api/permissions/catalog');
   const sites = useApi('/api/sites');
   const domains = useApi('/api/settings/domains');
@@ -41,8 +182,6 @@ export default function PermissionsTab() {
     reason: '',
   });
   const [preview, setPreview] = useState(null);
-
-  const selectedUser = (users.data?.users ?? []).find((u) => u.id === userId);
 
   const draftGrant = useMemo(
     () => ({
@@ -110,48 +249,9 @@ export default function PermissionsTab() {
 
   return (
     <>
-      <Notice icon="🔐" title="רק מנהל הטמעה רשאי לנהל הרשאות">
-        <span className="small">
-          הרשאה פרטנית מרחיבה או מצמצמת את תפקיד הבסיס. שלילה מפורשת גוברת על היתר,
-          ואין הרשאה משתמעת. כל שינוי נרשם ביומן הביקורת ונכנס לתוקף מיד, בלי פריסה מחדש.
-        </span>
-      </Notice>
-
-      <Panel title="בחירת משתמש">
-        <div className="row">
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="חיפוש לפי שם או דוא״ל"
-            aria-label="חיפוש משתמש"
-            style={{ maxWidth: 240 }}
-          />
-          <select
-            value={userId}
-            onChange={(e) => { setUserId(e.target.value); setPreview(null); }}
-            aria-label="בחירת משתמש"
-            style={{ maxWidth: 320 }}
-          >
-            <option value="">בחירת משתמש</option>
-            {(users.data?.users ?? []).map((user) => (
-              <option key={user.id} value={user.id}>
-                {user.full_name} — {ROLE_NAMES[user.base_role]}
-              </option>
-            ))}
-          </select>
-        </div>
-      </Panel>
-
-      {!userId ? (
-        <Panel>
-          <Empty icon="👤" title="בחר/י משתמש" text="מטריצת ההרשאות האפקטיביות תוצג כאן." />
-        </Panel>
-      ) : (
-        <>
           <Panel
-            title="הענקת הרשאה פרטנית"
-            subtitle={`${selectedUser?.full_name ?? ''} — תפקיד בסיס: ${ROLE_NAMES[selectedUser?.base_role] ?? ''}`}
+            title="הרשאה נקודתית"
+            subtitle={selectedUser && `${selectedUser.full_name}, ${ROLE_NAMES[selectedUser.base_role]}`}
           >
             <div className="grid grid-3">
               <Field label="פונקציה" required>
@@ -177,13 +277,13 @@ export default function PermissionsTab() {
               <Field label="סוג" required>
                 {(props) => (
                   <select {...props} value={draft.effect} onChange={(e) => setDraft({ ...draft, effect: e.target.value })}>
-                    <option value="allow">הרחבה — מתן הרשאה</option>
-                    <option value="deny">צמצום — שלילת הרשאה</option>
+                    <option value="allow">הרחבה: מתן הרשאה</option>
+                    <option value="deny">צמצום: שלילת הרשאה</option>
                   </select>
                 )}
               </Field>
 
-              <Field label="Scope" required>
+              <Field label="היקף" required>
                 {(props) => (
                   <select {...props} value={draft.scopeType}
                     onChange={(e) => setDraft({ ...draft, scopeType: e.target.value, scopeId: '' })}>
@@ -215,13 +315,8 @@ export default function PermissionsTab() {
 
             <Field
               label="סיבה"
-              required={draft.effect === 'allow'}
               error={save.fieldErrors.reason}
-              hint={
-                draft.effect === 'allow'
-                  ? 'הרחבה מעבר לתפקיד הבסיס מחייבת נימוק, שנשמר ביומן הביקורת'
-                  : 'אופציונלי בצמצום הרשאה'
-              }
+              hint="לא חובה. נשמרת ביומן הביקורת"
             >
               {(props) => (
                 <textarea {...props} value={draft.reason}
@@ -238,7 +333,7 @@ export default function PermissionsTab() {
                 type="button"
                 className="btn btn-primary"
                 onClick={() => save.run()}
-                disabled={save.busy || (draft.effect === 'allow' && draft.reason.trim().length < 5)}
+                disabled={save.busy}
               >
                 {save.busy ? 'שומר…' : 'שמירה'}
               </button>
@@ -251,23 +346,23 @@ export default function PermissionsTab() {
           </Panel>
 
           <Panel
-            title="הרשאות אפקטיביות"
+            title="מה מותר בפועל"
             subtitle={
               preview
                 ? 'התאים המסומנים בכתום ישתנו אם תישמר ההרשאה שבטיוטה'
-                : 'מה המשתמש יכול לעשות בפועל, כולל ה-Scope לכל פעולה'
+                : 'מה המשתמש יכול לעשות בפועל, כולל ההיקף של כל פעולה'
             }
             actions={preview && <Tag tone="accent">תצוגה מקדימה</Tag>}
             flush
           >
-            <StateView loading={effective.loading} error={effective.error} onRetry={effective.reload}>
+            <StateView loading={effective.first} error={effective.error} onRetry={effective.reload}>
               {matrix && <Matrix matrix={matrix} catalog={catalog.data?.resources ?? []} />}
             </StateView>
           </Panel>
 
           <Panel title="הרשאות פרטניות שהוענקו" flush>
             <StateView
-              loading={grants.loading}
+              loading={grants.first}
               error={grants.error}
               onRetry={grants.reload}
               empty={!grants.loading && (grants.data?.grants ?? []).length === 0}
@@ -277,7 +372,7 @@ export default function PermissionsTab() {
                 <table className="table table-cards">
                   <thead>
                     <tr>
-                      <th>הרשאה</th><th>סוג</th><th>Scope</th><th>תוקף</th>
+                      <th>הרשאה</th><th>סוג</th><th>היקף</th><th>תוקף</th>
                       <th>סיבה</th><th>מצב</th><th />
                     </tr>
                   </thead>
@@ -290,7 +385,7 @@ export default function PermissionsTab() {
                             {grant.effect === 'allow' ? 'הרחבה' : 'צמצום'}
                           </Tag>
                         </td>
-                        <td data-label="Scope">
+                        <td data-label="היקף">
                           {SCOPE_NAMES[grant.scope_type]}
                           {grant.scope_name && <div className="tiny muted">{grant.scope_name}</div>}
                         </td>
@@ -322,8 +417,6 @@ export default function PermissionsTab() {
               </div>
             </StateView>
           </Panel>
-        </>
-      )}
     </>
   );
 }
@@ -354,7 +447,7 @@ function Matrix({ matrix, catalog }) {
 
                 return (
                   <td key={action} className={className} title={cell.summary || undefined}>
-                    {cell.blocked ? '⛔' : cell.allowed ? (cell.scopes[0] ?? '✓') : '—'}
+                    {cell.blocked ? 'חסום' : cell.allowed ? (cell.scopes[0] ?? '✓') : '—'}
                     {cell.fromGrant && cell.allowed && <span title="מהרשאה פרטנית"> •</span>}
                   </td>
                 );
@@ -365,7 +458,7 @@ function Matrix({ matrix, catalog }) {
       </table>
 
       <div className="legend" style={{ padding: 'var(--space-3)' }}>
-        <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--success-bg)' }} />מותר, עם ה-Scope</span>
+        <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--success-bg)' }} />מותר, עם ההיקף</span>
         <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--danger-bg)' }} />נשלל במפורש</span>
         <span className="legend-item"><span className="legend-swatch" style={{ outline: '2px solid var(--primary)' }} />ישתנה אם תישמר הטיוטה</span>
         <span className="legend-item">• = מגיע מהרשאה פרטנית ולא מתפקיד הבסיס</span>

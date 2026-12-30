@@ -89,7 +89,7 @@ export default function AuditTab() {
 
       <Panel title={`${(audit.data?.entries ?? []).length} רשומות`} flush>
         <StateView
-          loading={audit.loading}
+          loading={audit.first}
           error={audit.error}
           onRetry={audit.reload}
           empty={!audit.loading && (audit.data?.entries ?? []).length === 0}

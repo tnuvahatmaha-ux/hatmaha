@@ -2,6 +2,7 @@ import { query, withTransaction } from '../lib/db.js';
 import { AppError } from '../lib/errors.js';
 import { addDays, weekStartOf, today } from '../lib/time.js';
 import { notify } from '../notifications/service.js';
+import { allowsWide, reachIds } from '../permissions/scope.js';
 
 /**
  * תוכנית הכשרה אישית — גאנט.
@@ -12,7 +13,6 @@ import { notify } from '../notifications/service.js';
  * כך האחוז בגאנט הוא תמיד אחוז מאושר. דיווח של מנהל מאושר מיד.
  */
 
-const isManager = (p) => p.baseRole === 'manager';
 
 const ITEM_SELECT = `
   select uti.id, uti.user_id, coalesce(uti.title, tti.title) as title,
@@ -34,14 +34,11 @@ const ITEM_SELECT = `
        order by t.week_start desc limit 1) last_ok on true
    where uti.deleted_at is null`;
 
-/** מי בטווח של הקורא: מנהל — כולם, מדריך — המשויכים אליו, מטמיע — עצמו */
-function scopeIds(principal) {
-  if (isManager(principal)) return null;
-  return [principal.userId, ...(principal.scopes.assignedUserIds ?? [])];
-}
+/** מי בטווח של הקורא, לפי ההרשאה ללשונית ההכשרה. null = כולם */
+const scopeIds = (principal, action = 'view') => reachIds(principal, 'training', action);
 
 export async function plans(principal, { siteId, domainId, userId }) {
-  const ids = scopeIds(principal);
+  const ids = await scopeIds(principal);
   const people = await query(
     `select distinct p.id, p.full_name, ts.name_he as training_status,
             (select string_agg(d.name, ', ' order by d.name) from user_domains ud
@@ -210,7 +207,7 @@ async function notifyManagers(tx, entityId, body) {
  * האישור כרגיל; אצל מנהל ההטמעה הוא מאושר מיד. התראה אחת למנהלים על הכול.
  */
 export async function reportBulk(actor, { itemIds, progressPct, note }) {
-  const ids = scopeIds(actor);
+  const ids = await scopeIds(actor, 'edit');
   return withTransaction({ actorId: actor.userId }, async (tx) => {
     const items = await tx.query(
       `select * from user_training_items where id = any($1::uuid[]) and deleted_at is null for update`,
@@ -236,7 +233,8 @@ export async function reportBulk(actor, { itemIds, progressPct, note }) {
 async function reportIn(tx, actor, item, { progressPct, note, weekStart }) {
   const itemId = item.id;
   const week = weekStart ?? weekStartOf(today());
-  const auto = isManager(actor);
+  // מי שמוסמך לאשר — הדיווח שלו מאושר מיד
+  const auto = await allowsWide(actor, 'training', 'approve', { targetUserId: item.user_id });
 
   // דיווח חדש מחליף דיווח שעוד ממתין על אותו שלב
   await tx.query(
@@ -258,7 +256,7 @@ async function reportIn(tx, actor, item, { progressPct, note, weekStart }) {
 }
 
 export async function pendingQueue(principal) {
-  const ids = scopeIds(principal);
+  const ids = await scopeIds(principal);
   return query(
     `select t.id, t.user_id, t.week_start, t.progress_pct, t.note, t.created_at,
             p.full_name, coalesce(uti.title, tti.title) as item_title, uti.progress_pct as current_pct,
@@ -541,7 +539,7 @@ export async function parseGanttFile({ fileName, data }) {
  * השלבים בדיוק בתאריכים שבגאנט. עובד שכבר שויך לתבנית לא יקבל שלבים כפולים.
  */
 export async function importGantt(actor, { name, rows, userIds, trackId }) {
-  const ids = scopeIds(actor);
+  const ids = await scopeIds(actor, 'edit');
   if (ids && userIds.some((u) => !ids.includes(u))) {
     throw new AppError('E_FORBIDDEN', 'חלק מהעובדים אינם באחריותך');
   }

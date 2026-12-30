@@ -81,7 +81,7 @@ describeDb('הרשאות — מקצה לקצה מול מסד אמיתי', () => 
     const res = await call('/api/permissions/catalog', { as: manager.id });
     expect(res.status).toBe(200);
     const { resources } = await res.json();
-    expect(resources).toHaveLength(19);
+    expect(resources).toHaveLength(22);
     expect(resources.map((r) => r.resource)).toContain('roster');
   });
 
@@ -107,16 +107,16 @@ describeDb('הרשאות — מקצה לקצה מול מסד אמיתי', () => 
     expect(grants.grants).toHaveLength(0);
   });
 
-  it('הרחבה ללא סיבה נדחית עם שם השדה', async () => {
-    const res = await call('/api/permissions/grants', {
-      as: manager.id,
-      method: 'POST',
-      body: { userId: implementer.id, permissionCode: 'roster.edit', effect: 'allow', scopeType: 'site', scopeId: siteId },
-    });
-    expect(res.status).toBe(400);
-    const { error } = await res.json();
-    expect(error.code).toBe('E_VALIDATION');
-    expect(error.details.fields[0].field).toBe('reason');
+  it('סיבה היא רשות, אבל Scope של אתר בלי אתר נדחה עם שם השדה', async () => {
+    const body = { userId: implementer.id, permissionCode: 'reports.view', effect: 'allow', scopeType: 'site' };
+    const bad = await call('/api/permissions/grants', { as: manager.id, method: 'POST', body });
+    expect(bad.status).toBe(400);
+    expect((await bad.json()).error.details.fields[0].field).toBe('scopeId');
+
+    const ok = await call('/api/permissions/grants', { as: manager.id, method: 'POST', body: { ...body, scopeId: siteId } });
+    expect(ok.status).toBe(201);
+    const { grant } = await ok.json();
+    await call(`/api/permissions/grants/${grant.id}`, { as: manager.id, method: 'DELETE', body: {} });
   });
 
   it('AC-02: מנהל מעניק הרשאה פרטנית, והיא נכנסת לתוקף מיד', async () => {

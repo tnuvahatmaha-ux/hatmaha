@@ -5,7 +5,10 @@ import { requirePermission } from '../middleware/requirePermission.js';
 import { validate } from '../middleware/validate.js';
 import { withIdempotency } from '../lib/idempotency.js';
 import { setETag } from '../lib/etag.js';
+import { AppError } from '../lib/errors.js';
+import { decideFor } from '../permissions/scope.js';
 import { sendCsv } from '../lib/csv.js';
+import { addShiftMatrix, addTable, newWorkbook, sendXlsx } from '../lib/xlsx.js';
 import { recordExport } from '../audit/service.js';
 import { uuid, dateStr, timeStr, sundayDate, idParam } from '../schemas/common.schema.js';
 import * as svc from '../services/roster.service.js';
@@ -38,13 +41,18 @@ rosterRouter.get(
     res.json({ versions: await svc.versions(req.validQuery.siteId, req.validQuery.weekStart) }),
 );
 
-/** הטיוטה הפתוחה לשבוע. נוצרת עצלנית אם אין. */
+/** הטיוטה הפתוחה לשבוע. נוצרת עצלנית אם אין. צופה בלבד מקבל את הגרסה האחרונה. */
 rosterRouter.get(
   '/draft',
   requirePermission('roster', 'view', (req) => ({ siteId: req.query.siteId })),
   validate({ query: z.object({ siteId: uuid, weekStart: dateStr }) }),
   async (req, res) => {
-    const draft = await svc.getOrCreateDraft(req.user, req.validQuery.siteId, req.validQuery.weekStart);
+    const { siteId, weekStart } = req.validQuery;
+    const { allowed } = await decideFor(req.user, 'roster', 'edit', { siteId });
+    const draft = allowed
+      ? await svc.getOrCreateDraft(req.user, siteId, weekStart)
+      : (await svc.versions(siteId, weekStart))[0];
+    if (!draft) throw new AppError('E_NOT_FOUND', 'עוד אין סידור לשבוע הזה');
     setETag(res, draft);
     res.json({ version: draft });
   },
@@ -56,7 +64,7 @@ rosterRouter.get(
   requirePermission('roster', 'view', versionScope),
   validate({ params: z.object({ versionId: uuid }) }),
   async (req, res) => {
-    const board = await svc.board(req.params.versionId);
+    const board = await svc.board(req.params.versionId, req.user);
     setETag(res, board.version);
     res.json(board);
   },
@@ -83,6 +91,39 @@ rosterRouter.post(
     });
     res.status(result.status).json(result.body);
   },
+);
+
+/** שיבוץ של עובד לכמה ימים: היום, ימים נבחרים או כל השבוע */
+rosterRouter.post(
+  '/versions/:versionId/assignments/bulk',
+  requirePermission('roster', 'create', versionScope),
+  validate({
+    params: z.object({ versionId: uuid }),
+    body: assignBody.omit({ date: true }).extend({
+      dates: z.array(dateStr).min(1, 'יש לבחור לפחות יום אחד').max(7),
+    }),
+  }),
+  async (req, res) => {
+    const result = await withIdempotency(req, 'roster.assignMany', async () => ({
+      status: 200,
+      body: await svc.assignMany(req.user, req.params.versionId, req.body, { traceId: req.traceId }),
+    }));
+    res.status(result.status).json(result.body);
+  },
+);
+
+/** הערה כללית לשבוע — מוצגת גם למטמיעים ובייצוא */
+rosterRouter.put(
+  '/week-notes',
+  requirePermission('roster', 'edit', (req) => ({ siteId: req.body?.siteId })),
+  validate({
+    body: z.object({
+      siteId: uuid,
+      weekStart: sundayDate,
+      note: z.string().trim().max(2000).nullish(),
+    }),
+  }),
+  async (req, res) => res.json({ weekNote: await svc.setWeekNote(req.user, req.body) }),
 );
 
 rosterRouter.patch(
@@ -168,13 +209,15 @@ rosterRouter.post(
   requirePermission('roster', 'publish', versionScope),
   validate({
     params: z.object({ versionId: uuid }),
-    body: z.object({ note: z.string().trim().max(500).nullish() }).default({}),
+    // force: פרסום בכל זאת, אחרי שהמנהל ראה ממה הוא מתעלם ואישר
+    body: z.object({ note: z.string().trim().max(500).nullish(), force: z.boolean().default(false) }).default({}),
   }),
   async (req, res) => {
     const result = await withIdempotency(req, 'roster.publish', async () => ({
       status: 200,
       body: await svc.publish(req.user, req.params.versionId, {
         note: req.body?.note,
+        force: req.body?.force ?? false,
         req,
         traceId: req.traceId,
       }),
@@ -195,6 +238,32 @@ rosterRouter.get(
       rowCount: rows.length,
     });
     sendCsv(res, `סידור-עבודה-${req.params.versionId.slice(0, 8)}.csv`, rows);
+  },
+);
+
+/** אקסל מעוצב: תחומים × ימים ומשמרות, מיקומים × ימים ומשמרות, ורשימה */
+rosterRouter.get(
+  '/versions/:versionId/export.xlsx',
+  requirePermission('roster', 'export', versionScope),
+  validate({ params: z.object({ versionId: uuid }) }),
+  async (req, res) => {
+    const [matrix, rows] = await Promise.all([
+      svc.exportMatrix(req.params.versionId), svc.exportRows(req.params.versionId),
+    ]);
+    const { version, days } = matrix;
+    const title = `סידור עבודה · ${version.site_name} · שבוע ${version.week_start.split('-').reverse().join('.')}`
+      + (version.status === 'draft' ? ' · טיוטה' : ` · גרסה ${version.version_number}`);
+    const wb = newWorkbook();
+    addShiftMatrix(wb, { name: 'לפי תחום', title, note: version.week_note, days, entries: matrix.byDomain });
+    addShiftMatrix(wb, {
+      name: 'לפי מיקום', title, note: version.week_note, days, entries: matrix.byLocation,
+      key: 'location', keyLabel: 'מיקום',
+    });
+    addTable(wb, 'רשימה', rows);
+    await recordExport(req, {
+      entityType: 'roster_versions', filters: { versionId: req.params.versionId }, rowCount: rows.length,
+    });
+    await sendXlsx(res, `סידור-${version.site_name}-${version.week_start}.xlsx`, wb);
   },
 );
 

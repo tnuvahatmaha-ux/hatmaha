@@ -26,6 +26,9 @@ const activityBody = z
     id: uuid.optional(),
     siteId: uuid,
     locationId: uuid.nullish(),
+    // מיקום במלל חופשי, למשל "מרלוג נתיבות"
+    locationText: z.string().trim().max(200).nullish(),
+    dayRole: z.enum(['primary', 'complementary']).default('primary'),
     activityTypeId: uuid,
     title: z.string().trim().max(200).nullish(),
     description: optionalText,
@@ -42,6 +45,15 @@ const activityBody = z
     // פעילות של כמה ימים: נוצרת פעילות לכל יום בטווח (ביצירה בלבד)
     untilDate: dateStr.nullish(),
     weekdays: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+    // השלמה ליום מלא: פעילות משלימה בשעות הפנויות שסביב הפעילות (ביצירה בלבד)
+    fillDay: z.object({
+      from: timeStr,
+      to: timeStr,
+      activityTypeId: uuid,
+      title: z.string().trim().max(200).nullish(),
+      locationId: uuid.nullish(),
+      locationText: z.string().trim().max(200).nullish(),
+    }).refine((v) => v.from < v.to, { message: 'סוף היום חייב להיות אחרי תחילתו', path: ['to'] }).nullish(),
   })
   .refine((v) => v.audience === 'all' || v.targetIds.length > 0, {
     message: 'יש לבחור לפחות יעד אחד לקהל שנבחר',
@@ -120,7 +132,7 @@ activitiesRouter.patch(
   requirePermission('activities', 'edit', activityScope),
   validate({ params: idParam, body: activityBody }),
   async (req, res) => {
-    const out = await svc.save(req.user, { ...req.body, id: req.params.id }, { req, traceId: req.traceId });
+    const out = await svc.save(req.user, { ...req.body, fillDay: null, id: req.params.id }, { req, traceId: req.traceId });
     res.status(out.status === 'approval_required' ? 202 : 200).json(out);
   },
 );
@@ -185,6 +197,7 @@ activitiesRouter.get(
       אתר: a.site_name,
       'סוג פעילות': a.type_name,
       כותרת: a.title ?? '',
+      'סוג ביום': a.day_role === 'complementary' ? 'משלימה' : 'מרכזית',
       מיקום: a.location_name ?? '',
       התחלה: a.start_time.slice(0, 5),
       סיום: a.end_time.slice(0, 5),

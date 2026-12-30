@@ -1,3 +1,4 @@
+import { Plus } from 'lucide-react';
 import { useState } from 'react';
 import { useApi, useAction } from '../../lib/useApi.js';
 import { post, del, newIdempotencyKey } from '../../lib/api.js';
@@ -57,7 +58,7 @@ export default function MentorsTab() {
         flush
       >
         <StateView
-          loading={mentors.loading}
+          loading={mentors.first}
           error={mentors.error}
           onRetry={mentors.reload}
           empty={!mentors.loading && (mentors.data?.mentors ?? []).length === 0}
@@ -82,7 +83,7 @@ export default function MentorsTab() {
               }
               actions={
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => setAddingTo(mentor)}>
-                  + תחום אחריות
+                  <Plus /> תחום אחריות
                 </button>
               }
             >
@@ -209,7 +210,7 @@ export function ResponsibilityForm({ mentor, onClose, onSaved }) {
         </span>
       </Notice>
 
-      <StateView loading={sites.loading || domains.loading} error={sites.error ?? domains.error}>
+      <StateView loading={sites.first || domains.first} error={sites.error ?? domains.error}>
         <Field label="אתר">
           {(props) => (
             <select {...props} value={form.siteId} onChange={(e) => setForm({ ...form, siteId: e.target.value })}>

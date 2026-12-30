@@ -1,5 +1,6 @@
 import { useApi } from '../lib/useApi.js';
 import { Modal, StateView, Tag, Notice } from './ui/index.jsx';
+import { Facts } from './Facts.jsx';
 import { fmtDate, fmtTime, dayName, STATUS_NAMES } from '../lib/format.js';
 
 /**
@@ -16,17 +17,17 @@ export function ActivityDetailDialog({ activityId, onClose }) {
   return (
     <Modal title={a ? (a.title || a.type_name) : 'פעילות'} onClose={onClose}
       footer={<button type="button" className="btn btn-ghost" onClick={onClose}>סגירה</button>}>
-      <StateView loading={detail.loading} error={detail.error} onRetry={detail.reload}>
+      <StateView loading={detail.first} error={detail.error} onRetry={detail.reload}>
         {a && (
           <>
-            <dl className="grid grid-2" style={{ marginBlockEnd: 'var(--space-4)' }}>
-              <Item label="מתי" value={`${dayName(a.activity_date)} ${fmtDate(a.activity_date)} · ${fmtTime(a.starts_at)}–${fmtTime(a.ends_at)}`} />
-              <Item label="איפה" value={[a.site_name, a.location_name].filter(Boolean).join(' · ') || '—'} />
-              <Item label="סוג" value={a.type_name} />
-              <Item label="תחום" value={[a.domain_name, a.sub_category_name].filter(Boolean).join(' · ') || '—'} />
-              <Item label="מעביר/ה" value={a.owner_name ? `${a.owner_name}${a.owner_phone ? ` · ${a.owner_phone}` : ''}` : '—'} />
-              <Item label="סטטוס" value={STATUS_NAMES[a.status] ?? a.status} />
-            </dl>
+            <Facts rows={[
+              ['מתי', <>{dayName(a.activity_date)} {fmtDate(a.activity_date)}, <span key="h" className="tnum">{fmtTime(a.starts_at)}–{fmtTime(a.ends_at)}</span></>],
+              ['איפה', [a.location_name, a.site_name].filter(Boolean).join(' · ')],
+              ['סוג', a.type_name],
+              ['תחום', [a.domain_name, a.sub_category_name].filter(Boolean).join(' · ')],
+              ['מעביר/ה', a.owner_name && `${a.owner_name}${a.owner_phone ? ` · ${a.owner_phone}` : ''}`],
+              ['סטטוס', STATUS_NAMES[a.status] ?? a.status],
+            ]} />
 
             {a.description && <Notice icon="📝"><span className="small" style={{ whiteSpace: 'pre-wrap' }}>{a.description}</span></Notice>}
 
@@ -66,10 +67,3 @@ export function ActivityDetailDialog({ activityId, onClose }) {
     </Modal>
   );
 }
-
-const Item = ({ label, value }) => (
-  <div>
-    <dt className="tiny muted">{label}</dt>
-    <dd style={{ margin: 0 }} className="bold small">{value}</dd>
-  </div>
-);
